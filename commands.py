@@ -23,7 +23,9 @@ HELP_ADMIN = (
     "  Group names and topic names also work, as words or as tags: #group_name, #topic_name\n\n"
     "Admin commands:\n"
     "/add <id or @username> - search inside this chat (the bot must be a member/admin there)\n"
-    "/chats - chats being searched\n"
+    "/chats - chats being searched, with their automatic #group tags\n"
+    "/retag - fix missing group names and rebuild the #group tags of all chats\n"
+    "/title <id> <name> - set the name (and #tag) of a group yourself\n"
     "/remove <id> - stop searching a chat and delete its videos from the index\n"
     "/index [id] - load OLD videos; continues where it stopped (needs SESSION_STRING)\n"
     "/reindex [id] - rescan from the start and refresh titles/hashtags\n"
@@ -57,6 +59,23 @@ def register(bot, user, state, username):
                 await bot.send_message(admin, text)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def read_title(chat_id):
+        try:
+            return tl_utils.get_display_name(await (user or bot).get_entity(chat_id)) or ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def ensure_added(chat_id):
+        """A chat that is indexed without /add would have no name (and no #group tag): add it properly."""
+        if chat_id in state["chat_ids"]:
+            return
+        title = await read_title(chat_id)
+        await db.add_chat(chat_id, title)
+        indexer.set_chat_title(chat_id, title)
+        state["chat_ids"].add(chat_id)
+        if title:
+            await db.apply_chat_title(chat_id, title)
 
     # ---------- live indexing: every new video posted in an added chat ----------
     @bot.on(events.NewMessage(func=lambda e: e.chat_id in state["chat_ids"]))
@@ -122,9 +141,11 @@ def register(bot, user, state, username):
                 "Add the bot to the group/channel first (as admin), then try again. "
                 "Use the full ID like -1001234567890.")
             return
+        previous = {r["chat_id"]: r["title"] for r in await db.list_chats()}.get(chat_id)
         await db.add_chat(chat_id, title)
         indexer.set_chat_title(chat_id, title)
         state["chat_ids"].add(chat_id)
+        await db.apply_chat_title(chat_id, title, previous)
         await indexer.refresh_topics(user or bot, chat_id, force=True)
         extra = f"Use /index {chat_id} to load old videos." if user else \
             "New videos are indexed automatically. (Old videos need SESSION_STRING and /index.)"
@@ -135,9 +156,59 @@ def register(bot, user, state, username):
         if not is_admin(event):
             return
         rows = await db.list_chats()
-        await event.respond("\n".join(
-            f"{r['title']} — {r['chat_id']} — {r['videos']} videos — #{slug(r['title'])}" + (" — indexing" if r["indexing"] else "")
-            for r in rows) or "No chats yet. Use /add first.")
+        lines = []
+        for r in rows:
+            tag = f"#{slug(r['title'])}" if slug(r["title"]) else "NO NAME, send /retag"
+            lines.append(f"{r['title'] or '(no name)'} — {r['chat_id']} — {r['videos']} videos — {tag}"
+                         + (" — indexing" if r["indexing"] else ""))
+        orphans = await db.orphan_chats()
+        if orphans:
+            lines.append("")
+            lines.append("Videos from chats that are not added (no group tag): "
+                         + ", ".join(str(c) for c in orphans) + ". Send /retag.")
+        await event.respond("\n".join(lines) or "No chats yet. Use /add first.")
+
+    @bot.on(events.NewMessage(pattern=r"^/retag(@\w+)?$", func=lambda e: e.is_private))
+    async def retag_cmd(event):
+        """Reads every group's current name from Telegram and gives all its videos the #group tag."""
+        if not is_admin(event):
+            return
+        existing = {r["chat_id"]: r["title"] for r in await db.list_chats()}
+        ids = sorted(set(existing) | set(await db.orphan_chats()))
+        if not ids:
+            await event.respond("No chats yet. Use /add first.")
+            return
+        lines = []
+        for chat_id in ids:
+            old = existing.get(chat_id)
+            title = (await read_title(chat_id)) or old or ""
+            if not slug(title):
+                lines.append(f"✗ {chat_id}: no usable name found. Use /title {chat_id} <name>")
+                continue
+            await db.add_chat(chat_id, title)
+            indexer.set_chat_title(chat_id, title)
+            state["chat_ids"].add(chat_id)
+            n = await db.apply_chat_title(chat_id, title, old)
+            note = "" if chat_id in existing else " (was not added, now added)"
+            lines.append(f"✓ {title} ({chat_id}): #{slug(title)} added to {n} videos{note}")
+        text = "\n".join(lines)
+        for i in range(0, len(text), 3800):
+            await event.respond(text[i:i + 3800])
+
+    @bot.on(events.NewMessage(pattern=r"^/title(@\w+)?\s+(-?\d+)\s+(.+)$", func=lambda e: e.is_private))
+    async def title_cmd(event):
+        if not is_admin(event):
+            return
+        chat_id, name = int(event.pattern_match.group(2)), event.pattern_match.group(3).strip()
+        if not slug(name):
+            await event.respond("The name needs at least one letter or digit.")
+            return
+        old = {r["chat_id"]: r["title"] for r in await db.list_chats()}.get(chat_id)
+        await db.add_chat(chat_id, name)
+        indexer.set_chat_title(chat_id, name)
+        state["chat_ids"].add(chat_id)
+        n = await db.apply_chat_title(chat_id, name, old)
+        await event.respond(f"Group name set to {name}. Tag: #{slug(name)} (added to {n} videos).")
 
     @bot.on(events.NewMessage(pattern=r"^/remove(@\w+)?\s+(-?\d+)$", func=lambda e: e.is_private))
     async def remove_cmd(event):
@@ -288,6 +359,8 @@ def register(bot, user, state, username):
         if any(t in state["jobs"] for t in targets):
             await event.respond("An index job is already running. Use /stop first.")
             return
+        for chat_id in targets:
+            await ensure_added(chat_id)
         if update:
             for chat_id in targets:
                 await db.reset_checkpoints(chat_id)

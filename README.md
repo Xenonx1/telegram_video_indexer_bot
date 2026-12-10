@@ -1,4 +1,4 @@
-# Telegram Video Search (inline bot) - v2.2
+# Telegram Video Search (inline bot) - v2.3
 
 Type `@yourbot some words` in any Telegram chat and pick a video. Results come from the channels/groups you add, as a list or a thumbnail grid.
 
@@ -38,6 +38,7 @@ Duplicates (same title + same size) are stored only once, even if the video is i
 - `/add <id or @username>`, `/chats`, `/remove <id>`
 - `/index [id]` loads old videos. It remembers its position: after a restart it continues by itself and tells you; running it later only reads new messages
 - `/reindex [id]` rescans from the start and refreshes titles/hashtags
+- `/retag` fixes missing group names and rebuilds the `#group` tag of every chat; `/title <id> <name>` sets a group's name yourself
 - `/check` tests whether the bot can read each chat, `/topics [id]` lists topics with their tags
 - `/stop`, `/dedupe`, `/stats`, `/dialogs`, `/mode grid|list`
 

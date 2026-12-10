@@ -125,20 +125,43 @@ async def _fill_fingerprints():
         total += len(rows)
 
 
+async def apply_chat_title(chat_id, title, old_title=None):
+    """Give every video of a chat its group name: words in the search text plus an automatic
+    #group_name tag. If the group was renamed, the previous automatic tag is removed.
+    Returns how many videos got the new tag."""
+    tag, words = slug(title), " ".join(tokenize(title))
+    if not tag:
+        return 0
+    old_tag = slug(old_title) if old_title else ""
+    if old_tag and old_tag != tag:
+        await _run("execute",
+                   "UPDATE tvs_videos SET hashtags = array_remove(hashtags, $2::text) "
+                   "WHERE chat_id = $1 AND hashtags @> ARRAY[$2::text]", chat_id, old_tag)
+    n = await _run(
+        "fetchval",
+        "WITH u AS (UPDATE tvs_videos SET hashtags = array_append(hashtags, $2::text), "
+        "search_text = search_text || ' ' || $3::text "
+        "WHERE chat_id = $1 AND NOT (hashtags @> ARRAY[$2::text]) RETURNING 1) SELECT count(*) FROM u",
+        chat_id, tag, words)
+    return n or 0
+
+
 async def _bake_chat_titles():
-    """Older videos: make them findable by their group name (words + an automatic #group_name tag)."""
+    """Older videos: make them findable by their group name (runs at every start, only touches
+    videos that do not have the group tag yet)."""
     total = 0
     for c in await _run("fetch", "SELECT chat_id, title FROM tvs_chats"):
-        tag, words = slug(c["title"]), " ".join(tokenize(c["title"]))
-        if not tag:
-            continue
-        total += await _run(
-            "fetchval",
-            "WITH u AS (UPDATE tvs_videos SET hashtags = array_append(hashtags, $2::text), "
-            "search_text = search_text || ' ' || $3::text "
-            "WHERE chat_id = $1 AND NOT (hashtags @> ARRAY[$2::text]) RETURNING 1) SELECT count(*) FROM u",
-            c["chat_id"], tag, words) or 0
+        total += await apply_chat_title(c["chat_id"], c["title"])
     return total
+
+
+async def orphan_chats():
+    """Chats that have videos in the index but are not in the list of added chats (no name, no live indexing)."""
+    rows = await _run(
+        "fetch",
+        "SELECT DISTINCT v.chat_id FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id "
+        "WHERE c.chat_id IS NULL")
+    return [r["chat_id"] for r in rows]
 
 
 async def dedupe():
