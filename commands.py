@@ -168,13 +168,14 @@ def register(bot, user, state, username):
                          + ", ".join(str(c) for c in orphans) + ". Send /retag.")
         await event.respond("\n".join(lines) or "No chats yet. Use /add first.")
 
-    @bot.on(events.NewMessage(pattern=r"^/retag(@\w+)?$", func=lambda e: e.is_private))
+    @bot.on(events.NewMessage(pattern=r"^/retag(@\w+)?(\s+-?\d+)?$", func=lambda e: e.is_private))
     async def retag_cmd(event):
         """Reads every group's current name from Telegram and gives all its videos the #group tag."""
         if not is_admin(event):
             return
         existing = {r["chat_id"]: r["title"] for r in await db.list_chats()}
-        ids = sorted(set(existing) | set(await db.orphan_chats()))
+        only = event.pattern_match.group(2)
+        ids = [int(only)] if only else sorted(set(existing) | set(await db.orphan_chats()))
         if not ids:
             await event.respond("No chats yet. Use /add first.")
             return
@@ -247,14 +248,17 @@ def register(bot, user, state, username):
         s = await db.stats()
         await event.respond(f"{s['videos']} videos in {s['chats']} chats, {fmt_size(s['bytes'])} total.")
 
-    @bot.on(events.NewMessage(pattern=r"^/check(@\w+)?$", func=lambda e: e.is_private))
+    @bot.on(events.NewMessage(pattern=r"^/check(@\w+)?(\s+-?\d+)?$", func=lambda e: e.is_private))
     async def check_cmd(event):
         """For every added chat: can the bot open it, is it a member/admin, can it load videos?"""
         if not is_admin(event):
             return
         rows = await db.list_chats()
+        only = event.pattern_match.group(2)
+        if only:
+            rows = [r for r in rows if r["chat_id"] == int(only)]
         if not rows:
-            await event.respond("No chats yet. Use /add first.")
+            await event.respond("No such chat. Use /add first.")
             return
         await event.respond(f"Checking {len(rows)} chat(s) as @{username}...")
         lines = []
@@ -278,8 +282,10 @@ def register(bot, user, state, username):
             try:
                 msgs = await bot.get_messages(peer, ids=sample)
                 ok = sum(1 for m in msgs if m is not None and getattr(m, "document", None))
+                missing = sum(1 for m in msgs if m is None)
                 hint = " -> make the bot ADMIN here" if (not ok and "admin" not in status.replace("not admin", "")) else ""
-                lines.append(f"{'✓' if ok else '✗'} {name}: {status}, {ok}/{len(sample)} sample videos load{hint}")
+                lines.append(f"{'✓' if ok else '✗'} {name}: {status}, {ok}/{len(sample)} sample videos load "
+                             f"(not found: {missing}){hint}")
             except Exception as exc:  # noqa: BLE001
                 lines.append(f"✗ {name}: {status}, loading failed ({type(exc).__name__}: {str(exc)[:80]})")
         text = "\n".join(lines)

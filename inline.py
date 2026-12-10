@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from telethon import errors, events, types
 from telethon import utils as tl_utils
+from telethon.tl import functions
 
 import config
 import db
@@ -20,6 +21,22 @@ FETCH_TIMEOUT = 8    # seconds to wait for Telegram before answering with what w
 _doc_cache = {}      # (chat_id, msg_id) -> (time, InputDocument, streamable)
 _peer_cache = {}     # chat_id -> input peer
 _grid_cache = {}     # user_id -> bool
+_fresh_tried = {}    # chat_id -> time of the last forced re-resolve
+
+
+async def _peer(bot, chat_id, fresh):
+    """Input peer of a chat. fresh=True asks Telegram again instead of trusting what was cached
+    (for example from before the bot became admin)."""
+    if not fresh and chat_id in _peer_cache:
+        return _peer_cache[chat_id]
+    if fresh:
+        real_id, _ = tl_utils.resolve_id(chat_id)
+        res = await bot(functions.channels.GetChannelsRequest([types.InputChannel(real_id, 0)]))
+        peer = tl_utils.get_input_peer(res.chats[0])
+    else:
+        peer = await bot.get_input_entity(chat_id)
+    _peer_cache[chat_id] = peer
+    return peer
 
 
 def allowed(user_id):
@@ -56,17 +73,24 @@ async def _fresh_documents(bot, rows, found, problems):
             need[r["chat_id"]].append(r)
 
     async def fetch(chat_id, items):
-        try:
-            peer = _peer_cache.get(chat_id)
-            if peer is None:
-                peer = _peer_cache[chat_id] = await bot.get_input_entity(chat_id)
-            msgs = await bot.get_messages(peer, ids=[i["msg_id"] for i in items])
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Cannot read chat %s (is this bot a member/admin there?): %s: %s",
-                        chat_id, type(exc).__name__, exc)
-            _peer_cache.pop(chat_id, None)
-            problems[chat_id] = type(exc).__name__.replace("Error", "")
-            return
+        ids = [i["msg_id"] for i in items]
+        msgs = []
+        for fresh in (False, True):
+            if fresh and now - _fresh_tried.get(chat_id, 0) < 300:
+                break                       # re-resolve a failing chat at most every 5 minutes
+            if fresh:
+                _fresh_tried[chat_id] = now
+            try:
+                peer = await _peer(bot, chat_id, fresh)
+                msgs = await bot.get_messages(peer, ids=ids)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Cannot read chat %s (is this bot a member/admin there?): %s: %s",
+                            chat_id, type(exc).__name__, exc)
+                _peer_cache.pop(chat_id, None)
+                problems[chat_id] = type(exc).__name__.replace("Error", "")
+                return
+            if any(m is not None and getattr(m, "document", None) for m in msgs):
+                break
         gone = []
         any_ok = any(m is not None and getattr(m, "document", None) for m in msgs)
         for item, msg in zip(items, msgs):
@@ -161,7 +185,7 @@ async def _answer(bot, event, user_id):
         reasons = {}
         for r in rows:
             if r["chat_id"] in problems:
-                reasons[r["chat_id"]] = f"{r['chat_title'] or r['chat_id']} ({problems[r['chat_id']]})"
+                reasons[r["chat_id"]] = f"{r['chat_title'] or 'chat'} [{r['chat_id']}] ({problems[r['chat_id']]})"
         if reasons:
             results = [_notice(
                 f"{len(rows)} matches, but their videos can't be loaded",

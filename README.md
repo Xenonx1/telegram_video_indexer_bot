@@ -1,4 +1,4 @@
-# Telegram Video Search (inline bot) - v2.3
+# Telegram Video Search (inline bot) - v2.4
 
 Type `@yourbot some words` in any Telegram chat and pick a video. Results come from the channels/groups you add, as a list or a thumbnail grid.
 
