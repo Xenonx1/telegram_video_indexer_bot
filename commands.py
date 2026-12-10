@@ -11,7 +11,7 @@ import config
 import db
 import indexer
 import inline
-from utils import fmt_size
+from utils import fmt_size, slug
 
 log = logging.getLogger("commands")
 
@@ -19,18 +19,19 @@ HELP_ADMIN = (
     "Inline video search\n\n"
     "Type @{username} followed by words in any chat. Only videos containing all the words (as whole words) are shown.\n"
     "  #tag      exact hashtag, e.g. #hindi or #notitle (videos without a title)\n"
-    "  word*     words starting with 'word'\n\n"
+    "  word*     words starting with 'word'\n"
+    "  Group names and topic names also work, as words or as tags: #group_name, #topic_name\n\n"
     "Admin commands:\n"
     "/add <id or @username> - search inside this chat (the bot must be a member/admin there)\n"
     "/chats - chats being searched\n"
     "/remove <id> - stop searching a chat and delete its videos from the index\n"
     "/index [id] - load OLD videos; continues where it stopped (needs SESSION_STRING)\n"
     "/reindex [id] - rescan from the start and refresh titles/hashtags\n"
-    "/rehashtag [id] - rebuild hashtags/search text for one chat or all chats\n"
-    "/stop - stop running jobs\n"
+    "/stop - stop running index jobs\n"
     "/check - test whether the bot can read each chat\n"
     "/dedupe - delete duplicate videos (same title and size, even across chats)\n"
     "/dialogs - list chats of the SESSION_STRING account\n"
+    "/topics [id] - topics found in your supergroups, with their #tags\n"
     "/stats - totals\n"
     "/mode grid|list - how results look"
 )
@@ -61,7 +62,9 @@ def register(bot, user, state, username):
     @bot.on(events.NewMessage(func=lambda e: e.chat_id in state["chat_ids"]))
     async def on_new_message(event):
         try:
-            if await indexer.index_message(event.message, event.chat_id):
+            if await indexer.handle_topic_service(event.message, event.chat_id):
+                return
+            if await indexer.index_message(event.message, event.chat_id, bot):
                 log.info("Indexed new video %s/%s", event.chat_id, event.message.id)
         except Exception:  # noqa: BLE001
             log.exception("Live indexing failed")
@@ -120,7 +123,9 @@ def register(bot, user, state, username):
                 "Use the full ID like -1001234567890.")
             return
         await db.add_chat(chat_id, title)
+        indexer.set_chat_title(chat_id, title)
         state["chat_ids"].add(chat_id)
+        await indexer.refresh_topics(user or bot, chat_id, force=True)
         extra = f"Use /index {chat_id} to load old videos." if user else \
             "New videos are indexed automatically. (Old videos need SESSION_STRING and /index.)"
         await event.respond(f"Added: {title} ({chat_id})\n{extra}")
@@ -131,7 +136,7 @@ def register(bot, user, state, username):
             return
         rows = await db.list_chats()
         await event.respond("\n".join(
-            f"{r['title']} — {r['chat_id']} — {r['videos']} videos" + (" — indexing" if r["indexing"] else "")
+            f"{r['title']} — {r['chat_id']} — {r['videos']} videos — #{slug(r['title'])}" + (" — indexing" if r["indexing"] else "")
             for r in rows) or "No chats yet. Use /add first.")
 
     @bot.on(events.NewMessage(pattern=r"^/remove(@\w+)?\s+(-?\d+)$", func=lambda e: e.is_private))
@@ -145,6 +150,24 @@ def register(bot, user, state, username):
         deleted = await db.remove_chat(chat_id)
         state["chat_ids"].discard(chat_id)
         await event.respond(f"Removed chat {chat_id} and {deleted} videos from the index.")
+
+    @bot.on(events.NewMessage(pattern=r"^/topics(@\w+)?(\s+-?\d+)?$", func=lambda e: e.is_private))
+    async def topics_cmd(event):
+        """Topics (and their #tags) found in each forum supergroup."""
+        if not is_admin(event):
+            return
+        arg = event.pattern_match.group(2)
+        chats = [int(arg)] if arg else [r["chat_id"] for r in await db.list_chats()]
+        lines = []
+        for chat_id in chats:
+            rows = [r for r in await db.topic_stats(chat_id) if r["topic"]]
+            if rows:
+                lines.append(f"{chat_id}:")
+                lines += [f"  {r['topic']} — {r['n']} videos — #{slug(r['topic'])}" for r in rows]
+        text = "\n".join(lines) or ("No topics found. Run /reindex on a supergroup that has topics enabled "
+                                    "(needs SESSION_STRING).")
+        for i in range(0, len(text), 3800):
+            await event.respond(text[i:i + 3800])
 
     @bot.on(events.NewMessage(pattern=r"^/stats(@\w+)?$", func=lambda e: e.is_private))
     async def stats_cmd(event):
@@ -184,7 +207,8 @@ def register(bot, user, state, username):
             try:
                 msgs = await bot.get_messages(peer, ids=sample)
                 ok = sum(1 for m in msgs if m is not None and getattr(m, "document", None))
-                lines.append(f"{'✓' if ok else '✗'} {name}: {status}, {ok}/{len(sample)} sample videos load")
+                hint = " -> make the bot ADMIN here" if (not ok and "admin" not in status.replace("not admin", "")) else ""
+                lines.append(f"{'✓' if ok else '✗'} {name}: {status}, {ok}/{len(sample)} sample videos load{hint}")
             except Exception as exc:  # noqa: BLE001
                 lines.append(f"✗ {name}: {status}, loading failed ({type(exc).__name__}: {str(exc)[:80]})")
         text = "\n".join(lines)
@@ -282,93 +306,6 @@ def register(bot, user, state, username):
         if is_admin(event):
             await start_job(event, update=True)
 
-    @bot.on(events.NewMessage(pattern=r"^/(?:rehashtag|rehash)(@\w+)?(?:\s+(-?\d+))?$", func=lambda e: e.is_private))
-    async def rehashtag_cmd(event):
-        if not is_admin(event):
-            return
-        if not user:
-            await event.respond(NEEDS_SESSION)
-            return
-
-        arg = event.pattern_match.group(2)
-        chats = await db.list_chats()
-        by_id = {row["chat_id"]: row for row in chats}
-        if arg:
-            chat_id = int(arg)
-            if chat_id not in by_id:
-                await event.respond("That chat is not in the index. Check /chats for its ID.")
-                return
-            targets = [by_id[chat_id]]
-        else:
-            targets = chats
-
-        if not targets:
-            await event.respond("No chats yet. Use /add first.")
-            return
-        target_ids = [row["chat_id"] for row in targets]
-        if any(chat_id in state["jobs"] for chat_id in target_ids):
-            await event.respond("A job is already running for at least one selected chat. Use /stop first.")
-            return
-
-        status = await event.respond(
-            f"Rebuilding hashtags and searchable text for {len(targets)} chat(s). "
-            "Existing video titles and duplicate records will be preserved.")
-
-        async def run_rehashtag():
-            totals = {"scanned": 0, "updated": 0, "missing": 0, "skipped": 0}
-            failures = []
-            current_name = ""
-            try:
-                for chat in targets:
-                    chat_id = chat["chat_id"]
-                    current_name = chat["title"] or str(chat_id)
-                    last_edit = 0.0
-
-                    async def progress(scanned, updated, missing, skipped, name=current_name):
-                        nonlocal last_edit
-                        now = time.time()
-                        if now - last_edit >= 5:
-                            last_edit = now
-                            await status.edit(
-                                f"Rehashtagging {name}: checked {scanned}, updated {updated}, "
-                                f"unavailable {missing}, skipped {skipped}...")
-
-                    try:
-                        result = await indexer.rehashtag_existing(user, chat_id, progress)
-                        for key in totals:
-                            totals[key] += result[key]
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        log.exception("Rehashtag failed for chat %s", chat_id)
-                        failures.append(f"{current_name} ({chat_id}): {type(exc).__name__}")
-
-                summary = (
-                    "Rehashtagging complete.\n"
-                    f"Chats: {len(targets)}\n"
-                    f"Videos checked: {totals['scanned']}\n"
-                    f"Records updated: {totals['updated']}\n"
-                    f"Messages unavailable: {totals['missing']}\n"
-                    f"Skipped non-video messages: {totals['skipped']}"
-                )
-                if failures:
-                    summary += "\n\nChats with errors:\n" + "\n".join(failures)
-                await status.edit(summary)
-            except asyncio.CancelledError:
-                await status.edit(
-                    "Rehashtagging stopped. "
-                    f"Checked {totals['scanned']} videos and updated {totals['updated']} records so far.")
-                raise
-            finally:
-                task = asyncio.current_task()
-                for chat_id in target_ids:
-                    if state["jobs"].get(chat_id) is task:
-                        state["jobs"].pop(chat_id, None)
-
-        task = asyncio.create_task(run_rehashtag())
-        for chat_id in target_ids:
-            state["jobs"][chat_id] = task
-
     @bot.on(events.NewMessage(pattern=r"^/stop(@\w+)?$", func=lambda e: e.is_private))
     async def stop_cmd(event):
         if not is_admin(event):
@@ -379,7 +316,7 @@ def register(bot, user, state, username):
         for t in tasks:
             t.cancel()
         state["jobs"].clear()
-        await event.respond(f"Stopped {len(tasks)} running job(s).")
+        await event.respond(f"Stopped {len(tasks)} job(s).")
 
     async def resume_jobs():
         """After a restart: continue index jobs that were interrupted."""

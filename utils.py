@@ -1,22 +1,12 @@
-"""Pure text helpers shared by indexing, search and rehashtag jobs."""
+"""Pure helper functions (no third-party imports, easy to test)."""
 import hashlib
 import os
 import re
 
-NO_TITLE_TAG = "notitle"
+NO_TITLE_TAG = "notitle"      # hashtag given to videos that have no caption and no file name
 
-# Supports adjacent hashtags (#one#two), underscores, and Unicode letters.
-_HASHTAG_GROUP = re.compile(r"(?<![\w/&])((?:#[\w]{1,40})+)", re.UNICODE)
+_HASHTAG_GROUP = re.compile(r"(?<![\w/&])((?:#\w+)+)", re.UNICODE)   # "#a#b" counts as two tags
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-
-# Canonical tag names are stored without a leading '#'.
-_AUTO_PATTERNS = (
-    ("resolution", re.compile(r"(?<![a-z0-9])(480p|720p|1080p|1440p|2160p|4k|8k)(?![a-z0-9])", re.I)),
-    ("source", re.compile(r"(?<![a-z0-9])(blu[ ._-]?ray|web[ ._-]?dl|webrip|brrip|hdtv|hdrip|dvdrip|camrip|cam)(?![a-z0-9])", re.I)),
-    ("codec", re.compile(r"(?<![a-z0-9])(x264|x265|h264|h265|hevc|av1|aac|ac3|eac3|dts|truehd)(?![a-z0-9])", re.I)),
-    ("year", re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")),
-    ("language", re.compile(r"(?<![a-z])(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|gujarati|korean|japanese)(?![a-z])", re.I)),
-)
 
 
 def _clean(text):
@@ -24,52 +14,25 @@ def _clean(text):
 
 
 def tokenize(text):
-    """Lowercase Unicode words; punctuation, underscores and symbols separate words."""
+    """Lowercase words of a text. '_', '.', '-' and other symbols separate words."""
     return _TOKEN_RE.findall(_clean(text).lower())
 
 
-def extract_hashtags(text, limit=30):
-    """Extract explicit caption hashtags, normalised to lowercase without '#'."""
+def extract_hashtags(text, limit=15):
+    """Real #hashtags written in the caption: lowercase, no duplicates, no digit-only tags."""
     tags, seen = [], set()
     for group in _HASHTAG_GROUP.findall(_clean(text)):
-        for raw in group.split("#"):
-            tag = raw.lower().strip("_")
-            if not tag or len(tag) > 40 or tag in seen:
+        for tag in group.split("#"):
+            tag = tag.lower().strip("_")
+            if not tag or tag.isdigit() or len(tag) > 40 or tag in seen:
                 continue
             seen.add(tag)
             tags.append(tag)
     return tags[:limit]
 
 
-def extract_auto_hashtags(*texts):
-    """Infer common media metadata tags from the title, filename and caption."""
-    source = " ".join(_clean(part) for part in texts).lower()
-    tags, seen = [], set()
-    for _kind, pattern in _AUTO_PATTERNS:
-        for match in pattern.findall(source):
-            value = match.lower()
-            value = re.sub(r"[ ._-]+", "", value)
-            if value not in seen:
-                seen.add(value)
-                tags.append(value)
-    return tags
-
-
-def make_hashtags(caption, file_name, title):
-    """Combine real caption hashtags and inferred media metadata tags."""
-    tags, seen = [], set()
-    for tag in extract_hashtags(caption) + extract_auto_hashtags(title, file_name, caption):
-        tag = tag.lower().lstrip("#").strip("_")
-        if tag and tag not in seen:
-            seen.add(tag)
-            tags.append(tag)
-    if (not title or title.strip().lower() == "untitled") and NO_TITLE_TAG not in seen:
-        tags.append(NO_TITLE_TAG)
-    return tags
-
-
 def make_title(caption, file_name):
-    """First meaningful caption line without hashtags; otherwise use filename."""
+    """First caption line without #tags; falls back to the file name; '' if there is neither."""
     for line in _clean(caption).splitlines():
         text = _HASHTAG_GROUP.sub(" ", line)
         text = re.sub(r"\s+", " ", text).strip(" -|:")
@@ -85,7 +48,7 @@ def make_title(caption, file_name):
 
 
 def make_meta(caption, file_name):
-    """Return a display title and explicit caption hashtags."""
+    """Returns (title, hashtags). Videos without any title get 'Untitled' and the #notitle tag."""
     title = make_title(caption, file_name)
     tags = extract_hashtags(caption)
     if not title:
@@ -95,16 +58,15 @@ def make_meta(caption, file_name):
     return title, tags
 
 
-def make_search_text(title, file_name, tags, caption=""):
-    """Index all caption lines, title, filename and hashtags as searchable words."""
-    content = " ".join([
-        title or "",
-        file_name or "",
-        caption or "",
-        " ".join(tags or []),
-    ])
-    # Stable de-duplication keeps the generated tsvector reasonably small.
-    return " ".join(dict.fromkeys(tokenize(content)))
+def slug(text, limit=40):
+    """'Webcam/live' -> 'webcam_live'. Used as the automatic hashtag of a group or topic."""
+    return "_".join(tokenize(text))[:limit].rstrip("_")
+
+
+def make_search_text(title, file_name, tags, extra=()):
+    """Normalised text stored in the database; searches match whole words in it.
+    extra = more words to make findable (group title, topic title)."""
+    return " ".join(tokenize(" ".join([title or "", file_name or "", " ".join(tags or []), " ".join(extra)])))
 
 
 def make_fp(title, size):
@@ -114,21 +76,23 @@ def make_fp(title, size):
 
 
 def parse_query(q):
-    """Return (exact hashtags, [(word, is_prefix), ...]) from an inline query."""
+    """Split what the user typed into (hashtags, [(word, is_prefix), ...]).
+
+    '#tag' must match a hashtag exactly. Words must match whole words; a trailing '*'
+    (mom*) makes that word match as a prefix.
+    """
     q = _clean(q)
-    tags, seen = [], set()
-    for raw in re.findall(r"#([\w]{1,40})", q, re.UNICODE):
-        tag = raw.lower().strip("_")
-        if tag and tag not in seen:
-            seen.add(tag)
-            tags.append(tag)
-    rest = re.sub(r"#[\w]{1,40}", " ", q, flags=re.UNICODE)
+    tags = []
+    for t in re.findall(r"#(\w+)", q):
+        t = t.lower().strip("_")
+        if t and t not in tags:
+            tags.append(t)
+    rest = re.sub(r"#\w+", " ", q)
     terms = []
     for raw in rest.split():
-        prefix = raw.endswith("*")
-        toks = tokenize(raw[:-1] if prefix else raw)
+        toks = tokenize(raw)
         for i, tok in enumerate(toks):
-            terms.append((tok, prefix and i == len(toks) - 1))
+            terms.append((tok, raw.endswith("*") and i == len(toks) - 1))
     return tags[:5], terms[:8]
 
 

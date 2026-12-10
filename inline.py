@@ -4,21 +4,20 @@ import logging
 import time
 from collections import defaultdict
 
-from telethon import events, types
+from telethon import errors, events, types
 from telethon import utils as tl_utils
 
 import config
 import db
-from utils import fmt_dur, fmt_size
+from utils import fmt_dur, fmt_size, slug
 
 log = logging.getLogger("inline")
 
-PAGE = 30            # target results per page (Telegram allows up to 50)
-MAX_SCAN = 150       # max DB rows scanned per inline call to stay within inline timeout
+PAGE = 30            # results per page (Telegram allows up to 50)
 DOC_TTL = 600        # seconds a fresh document reference is reused
 FETCH_TIMEOUT = 8    # seconds to wait for Telegram before answering with what we have
 
-_doc_cache = {}      # (chat_id, msg_id) -> (time, InputDocument)
+_doc_cache = {}      # (chat_id, msg_id) -> (time, InputDocument, streamable)
 _peer_cache = {}     # chat_id -> input peer
 _grid_cache = {}     # user_id -> bool
 
@@ -38,15 +37,21 @@ async def set_grid(user_id, grid):
     await db.set_grid(user_id, grid)
 
 
+def _is_streamable(document):
+    """Telegram only accepts the 'video' inline type for videos flagged as streamable."""
+    return any(isinstance(a, types.DocumentAttributeVideo) and getattr(a, "supports_streaming", False)
+               for a in getattr(document, "attributes", []))
+
+
 async def _fresh_documents(bot, rows, found, problems):
     """The bot fetches each video message itself, so the file reference is valid for the bot.
-    Fills found {video_id: InputDocument} and problems {chat_id: short reason} for chats it cannot load."""
+    Fills found {video_id: (InputDocument, streamable)} and problems {chat_id: short reason}."""
     now = time.time()
     need = defaultdict(list)
     for r in rows:
         hit = _doc_cache.get((r["chat_id"], r["msg_id"]))
         if hit and now - hit[0] < DOC_TTL:
-            found[r["id"]] = hit[1]
+            found[r["id"]] = (hit[1], hit[2])
         else:
             need[r["chat_id"]].append(r)
 
@@ -67,14 +72,16 @@ async def _fresh_documents(bot, rows, found, problems):
         for item, msg in zip(items, msgs):
             if msg is not None and getattr(msg, "document", None):
                 doc = tl_utils.get_input_document(msg.document)
-                _doc_cache[(chat_id, item["msg_id"])] = (time.time(), doc)
-                found[item["id"]] = doc
+                streamable = _is_streamable(msg.document)
+                _doc_cache[(chat_id, item["msg_id"])] = (time.time(), doc, streamable)
+                found[item["id"]] = (doc, streamable)
             elif any_ok:
                 gone.append(item["id"])  # the chat is readable, so this message was deleted
         if gone:
             await db.delete_by_ids(gone)
         if not any_ok:
-            log.warning("Chat %s: the chat opened but none of %s video messages were found", chat_id, len(items))
+            log.warning("Chat %s: the chat opened but none of %s video messages were found "
+                        "(bot not admin / privacy mode, or messages deleted)", chat_id, len(items))
             problems[chat_id] = "messages not found"
 
     await asyncio.gather(*(fetch(c, items) for c, items in need.items()))
@@ -83,8 +90,12 @@ async def _fresh_documents(bot, rows, found, problems):
 
 
 def _description(row):
-    tags = " ".join("#" + t for t in list(row["hashtags"])[:3])
-    parts = [fmt_dur(row["duration"]), fmt_size(row["size"]), row["chat_title"] or "", tags]
+    auto = {slug(row["chat_title"] or ""), slug(row["topic_title"] or "")}    # group/topic tags are shown as names
+    tags = " ".join("#" + t for t in [t for t in row["hashtags"] if t not in auto][:3])
+    where = row["chat_title"] or ""
+    if row["topic_title"]:
+        where = f"{where} / {row['topic_title']}" if where else row["topic_title"]
+    parts = [fmt_dur(row["duration"]), fmt_size(row["size"]), where, tags]
     return " · ".join(p for p in parts if p)
 
 
@@ -94,25 +105,29 @@ def _notice(title, text):
         send_message=types.InputBotInlineMessageText(message=f"{title}\n{text}", no_webpage=True))
 
 
-def _build_inline_result(row, doc):
-    title_lower = (row["title"] or "").lower()
-    res_type = "document" if ".mkv" in title_lower or ".avi" in title_lower else "video"
-    return types.InputBotInlineResultDocument(
-        id=f"v{row['id']}",
-        type=res_type,
-        document=doc,
-        send_message=types.InputBotInlineMessageMediaAuto(message=row["title"][:1000], entities=None),
-        title=row["title"],
-        description=_description(row),
-    )
+def _video_results(rows, found, force_file):
+    results = []
+    for r in rows:
+        hit = found.get(r["id"])
+        if hit is None:
+            continue
+        doc, streamable = hit
+        results.append(types.InputBotInlineResultDocument(
+            id=f"v{r['id']}",
+            type="video" if streamable and not force_file else "file",
+            document=doc,
+            send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None),
+            title=r["title"],
+            description=_description(r),
+        ))
+    return results
 
 
 def register(bot):
     @bot.on(events.InlineQuery())
     async def on_inline(event):
-        user_id = event.sender_id
         try:
-            await _answer(bot, event, user_id)
+            await _answer(bot, event, event.sender_id)
         except Exception:  # noqa: BLE001
             log.exception("Inline query %r failed", event.text)
             try:
@@ -128,74 +143,49 @@ async def _answer(bot, event, user_id):
                            switch_pm="This bot is private", switch_pm_param="private")
         return
     try:
-        start_offset = max(int(event.offset or 0), 0)
+        offset = max(int(event.offset or 0), 0)
     except ValueError:
-        start_offset = 0
+        offset = 0
 
-    cur_offset = start_offset
-    scanned = 0
-    more = False
+    rows, more = await db.search(event.text, PAGE, offset)
     found, problems = {}, {}
-    playable_rows = []
-    seen_ids = set()
-
-    while len(playable_rows) < PAGE and scanned < MAX_SCAN:
-        batch_rows, batch_more = await db.search(event.text, PAGE, cur_offset)
-        more = batch_more
-        if not batch_rows:
-            break
-
-        cur_offset += len(batch_rows)
-        scanned += len(batch_rows)
-
-        try:
-            await asyncio.wait_for(_fresh_documents(bot, batch_rows, found, problems), FETCH_TIMEOUT)
-        except asyncio.TimeoutError:
-            log.warning("Telegram was slow for query %r, answering with %s results so far",
-                        event.text, len(playable_rows))
-            break
-
-        for r in batch_rows:
-            if r["id"] in seen_ids:
-                continue
-            if found.get(r["id"]) is not None:
-                seen_ids.add(r["id"])
-                playable_rows.append(r)
-                if len(playable_rows) == PAGE:
-                    break
-
-        if not batch_more:
-            break
-
+    try:
+        await asyncio.wait_for(_fresh_documents(bot, rows, found, problems), FETCH_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.warning("Telegram was slow for query %r, answering with %s of %s results", event.text, len(found), len(rows))
     grid = await get_grid(user_id)
-    results = [_build_inline_result(r, found[r["id"]]) for r in playable_rows]
 
     notice_only = False
-    if not results and scanned > 0 and problems and user_id in config.ADMIN_IDS:
-        reasons = {
-            cid: f"{cid} ({reason})"
-            for cid, reason in problems.items()
-        }
-        # Prefer human-readable chat titles when available
-        for r in playable_rows:
-            reasons.pop(r["chat_id"], None)
+    results = _video_results(rows, found, force_file=False)
+    if rows and not results and user_id in config.ADMIN_IDS:
+        reasons = {}
+        for r in rows:
+            if r["chat_id"] in problems:
+                reasons[r["chat_id"]] = f"{r['chat_title'] or r['chat_id']} ({problems[r['chat_id']]})"
         if reasons:
-            results = [_notice(f"{scanned} matches checked, but their videos can't be loaded",
-                               "; ".join(reasons.values()) + ". Send /check to the bot.")]
+            results = [_notice(
+                f"{len(rows)} matches, but their videos can't be loaded",
+                "; ".join(reasons.values()) + ". Make the bot ADMIN in these chats. Send /check to the bot.")]
             notice_only = True
-            log.warning("Query %r: %s checked, cannot load from: %s",
-                        event.text, scanned, list(reasons.values()))
-
-    has_next = (len(playable_rows) == PAGE and more) or (more and scanned >= MAX_SCAN)
-    next_offset = str(cur_offset) if (has_next and not notice_only) else None
+            log.warning("Query %r: %s matches but cannot load from: %s", event.text, len(rows), list(reasons.values()))
 
     switch_text = "Switch to list view" if grid else "Switch to grid view"
-    await event.answer(
-        results,
-        cache_time=5,
-        private=True,
-        gallery=grid and bool(results),
-        next_offset=next_offset,
-        switch_pm=None if start_offset else switch_text,
-        switch_pm_param="" if start_offset else ("list" if grid else "grid"),
-    )
+
+    async def send(res, gallery):
+        await event.answer(
+            res,
+            cache_time=5,
+            private=True,
+            gallery=gallery,
+            next_offset=str(offset + PAGE) if more and not notice_only else None,
+            switch_pm=None if offset else switch_text,
+            switch_pm_param="" if offset else ("list" if grid else "grid"),
+        )
+
+    try:
+        await send(results, grid and not notice_only)
+    except errors.RPCError as exc:
+        # Telegram refused something in the list (for example a video type it does not accept).
+        # Retry with plain file results in list layout, which it always accepts.
+        log.warning("Telegram rejected the results for %r (%s); retrying as plain files", event.text, exc)
+        await send(_video_results(rows, found, force_file=True), False)

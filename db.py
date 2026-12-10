@@ -7,14 +7,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import asyncpg
 
 import config
-from utils import make_fp, parse_query
+from utils import make_fp, parse_query, slug, tokenize
 
 log = logging.getLogger("db")
 pool = None
 
 SCHEMA = """
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
-
 CREATE TABLE IF NOT EXISTS tvs_chats (
     chat_id  BIGINT PRIMARY KEY,
     title    TEXT NOT NULL DEFAULT '',
@@ -38,13 +36,19 @@ CREATE TABLE IF NOT EXISTS tvs_videos (
     UNIQUE (chat_id, msg_id)
 );
 ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS fp TEXT;
+ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS topic_id BIGINT;
+ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS topic_title TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS tvs_topics (
+    chat_id  BIGINT NOT NULL,
+    topic_id BIGINT NOT NULL,
+    title    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (chat_id, topic_id)
+);
 ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS tsv tsvector
     GENERATED ALWAYS AS (to_tsvector('simple', search_text)) STORED;
 CREATE INDEX IF NOT EXISTS tvs_videos_posted_idx ON tvs_videos (posted_at DESC);
 CREATE INDEX IF NOT EXISTS tvs_videos_tsv_idx    ON tvs_videos USING GIN (tsv);
 CREATE INDEX IF NOT EXISTS tvs_videos_tags_idx   ON tvs_videos USING GIN (hashtags);
-CREATE INDEX IF NOT EXISTS idx_tvs_videos_title_trgm ON tvs_videos USING GIN (title gin_trgm_ops);
-CREATE INDEX IF NOT EXISTS idx_tvs_videos_search_trgm ON tvs_videos USING GIN (search_text gin_trgm_ops);
 
 CREATE TABLE IF NOT EXISTS tvs_users (
     user_id BIGINT PRIMARY KEY,
@@ -85,11 +89,14 @@ async def init():
     else:
         raise RuntimeError(f"Could not connect to the database: {last}")
 
+    # One-time upgrade of older data: fingerprint every video, remove duplicates, then enforce uniqueness.
     filled = await _fill_fingerprints()
     removed = await dedupe()
+    baked = await _bake_chat_titles()
     await _run("execute", "CREATE UNIQUE INDEX IF NOT EXISTS tvs_videos_fp_uq ON tvs_videos (fp)")
-    if filled or removed:
-        log.info("Upgrade: fingerprinted %s videos, removed %s duplicates", filled, removed)
+    if filled or removed or baked:
+        log.info("Upgrade: fingerprinted %s videos, removed %s duplicates, added group names to %s videos",
+                 filled, removed, baked)
     log.info("Database ready")
 
 
@@ -116,6 +123,22 @@ async def _fill_fingerprints():
             "(SELECT unnest($1::bigint[]) AS id, unnest($2::text[]) AS fp) d WHERE t.id = d.id",
             [r["id"] for r in rows], [make_fp(r["title"], r["size"]) for r in rows])
         total += len(rows)
+
+
+async def _bake_chat_titles():
+    """Older videos: make them findable by their group name (words + an automatic #group_name tag)."""
+    total = 0
+    for c in await _run("fetch", "SELECT chat_id, title FROM tvs_chats"):
+        tag, words = slug(c["title"]), " ".join(tokenize(c["title"]))
+        if not tag:
+            continue
+        total += await _run(
+            "fetchval",
+            "WITH u AS (UPDATE tvs_videos SET hashtags = array_append(hashtags, $2::text), "
+            "search_text = search_text || ' ' || $3::text "
+            "WHERE chat_id = $1 AND NOT (hashtags @> ARRAY[$2::text]) RETURNING 1) SELECT count(*) FROM u",
+            c["chat_id"], tag, words) or 0
+    return total
 
 
 async def dedupe():
@@ -187,82 +210,55 @@ async def indexing_chats():
 
 # ---------------- videos ----------------
 _INSERT_MANY = """
-INSERT INTO tvs_videos (chat_id, msg_id, title, hashtags, search_text, mime, size, duration, posted_at, fp)
+INSERT INTO tvs_videos (chat_id, msg_id, title, hashtags, search_text, mime, size, duration, posted_at, fp,
+                        topic_id, topic_title)
 SELECT x.chat_id, x.msg_id, x.title, COALESCE(string_to_array(NULLIF(x.tags, ''), ' '), '{}'::text[]),
-       x.search_text, x.mime, x.size, x.duration, x.posted_at, x.fp
+       x.search_text, x.mime, x.size, x.duration, x.posted_at, x.fp, x.topic_id, COALESCE(x.topic_title, '')
 FROM jsonb_to_recordset($1::jsonb) AS x(chat_id bigint, msg_id bigint, title text, tags text, search_text text,
-                                        mime text, size bigint, duration int, posted_at timestamptz, fp text)
+                                        mime text, size bigint, duration int, posted_at timestamptz, fp text,
+                                        topic_id bigint, topic_title text)
 ON CONFLICT DO NOTHING
 RETURNING id
 """
 
 _UPSERT_ONE = """
-INSERT INTO tvs_videos (chat_id, msg_id, title, hashtags, search_text, mime, size, duration, posted_at, fp)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+INSERT INTO tvs_videos (chat_id, msg_id, title, hashtags, search_text, mime, size, duration, posted_at, fp,
+                        topic_id, topic_title)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 ON CONFLICT (chat_id, msg_id) DO UPDATE SET title=EXCLUDED.title, hashtags=EXCLUDED.hashtags,
     search_text=EXCLUDED.search_text, mime=EXCLUDED.mime, size=EXCLUDED.size,
-    duration=EXCLUDED.duration, fp=EXCLUDED.fp
+    duration=EXCLUDED.duration, fp=EXCLUDED.fp, topic_id=EXCLUDED.topic_id, topic_title=EXCLUDED.topic_title
 RETURNING (xmax = 0) AS inserted
 """
 
 
 async def add_videos(rows, update=False):
-    """Save video metadata; hashtag normalization is shared by the indexer."""
+    """Save many videos at once. A video whose chat/message or title+size already exists is skipped
+    (nothing is overwritten, no duplicates). With update=True existing rows get refreshed instead.
+    Returns the number of NEW videos."""
     if not rows:
         return 0
     if not update:
         payload = json.dumps([{
             "chat_id": v["chat_id"], "msg_id": v["msg_id"], "title": v["title"],
-            "tags": " ".join(dict.fromkeys(v["hashtags"])),
-            "search_text": v["search_text"], "mime": v["mime"],
+            "tags": " ".join(v["hashtags"]), "search_text": v["search_text"], "mime": v["mime"],
             "size": v["size"], "duration": v["duration"], "posted_at": v["posted_at"].isoformat(),
-            "fp": v["fp"],
+            "fp": v["fp"], "topic_id": v.get("topic_id"), "topic_title": v.get("topic_title") or "",
         } for v in rows])
         return len(await _run("fetch", _INSERT_MANY, payload))
     new = 0
     for v in rows:
-        clean_tags = list(dict.fromkeys(v["hashtags"]))
         try:
-            r = await _run("fetchrow", _UPSERT_ONE, v["chat_id"], v["msg_id"], v["title"], clean_tags,
-                           v["search_text"], v["mime"], v["size"], v["duration"], v["posted_at"], v["fp"])
+            r = await _run("fetchrow", _UPSERT_ONE, v["chat_id"], v["msg_id"], v["title"], v["hashtags"],
+                           v["search_text"], v["mime"], v["size"], v["duration"], v["posted_at"], v["fp"],
+                           v.get("topic_id"), v.get("topic_title") or "")
         except asyncpg.exceptions.UniqueViolationError:
-            log.warning("Skipped fingerprint collision while updating %s/%s", v["chat_id"], v["msg_id"])
+            # the refreshed title+size now equals another video: this one is the duplicate
+            await _run("execute", "DELETE FROM tvs_videos WHERE chat_id=$1 AND msg_id=$2", v["chat_id"], v["msg_id"])
             continue
         if r and r["inserted"]:
             new += 1
     return new
-
-
-async def rehashtag_batch(chat_id, after_id=0, limit=100):
-    """Return a keyset-paginated batch of indexed messages for a chat."""
-    return await _run(
-        "fetch",
-        "SELECT id, chat_id, msg_id, title FROM tvs_videos "
-        "WHERE chat_id=$1 AND id>$2 ORDER BY id LIMIT $3",
-        chat_id, after_id, limit)
-
-
-async def update_rehashtags(rows):
-    """Refresh hashtags and searchable text without changing visible titles/fingerprints."""
-    if not rows:
-        return 0
-    payload = json.dumps([{
-        "id": int(v["id"]),
-        "tags": " ".join(dict.fromkeys(v["hashtags"])),
-        "search_text": v["search_text"],
-    } for v in rows])
-    result = await _run(
-        "execute",
-        "UPDATE tvs_videos AS v SET "
-        "hashtags=COALESCE(string_to_array(NULLIF(x.tags, ''), ' '), '{}'::text[]), "
-        "search_text=x.search_text "
-        "FROM jsonb_to_recordset($1::jsonb) AS x(id bigint, tags text, search_text text) "
-        "WHERE v.id=x.id",
-        payload)
-    try:
-        return int(result.rsplit(" ", 1)[-1])
-    except (AttributeError, ValueError):
-        return len(rows)
 
 
 async def delete_by_ids(video_ids):
@@ -277,28 +273,25 @@ async def delete_messages(chat_id, msg_ids):
 
 
 _COLUMNS = ("SELECT v.id, v.chat_id, v.msg_id, v.title, v.hashtags, v.size, v.duration, v.posted_at, "
-            "c.title AS chat_title FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id")
+            "v.topic_title, c.title AS chat_title FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id")
 
 
-async def _query(tags, terms, limit, offset, use_partial=False):
+async def _query(tags, terms, limit, offset, regex):
     args, where, order = [], [], "v.posted_at DESC, v.id DESC"
     if terms:
-        if use_partial:
-            for tok, _ in terms:
-                args.append(tok)
-                idx = len(args)
-                where.append(f"(v.search_text ILIKE '%' || ${idx} || '%' OR v.title ILIKE '%' || ${idx} || '%')")
-        else:
+        if regex:   # slow fallback: whole-word regex, used only when the fast search finds nothing
+            for tok, prefix in terms:
+                args.append(r"\m" + tok + ("" if prefix else r"\M"))
+                where.append(f"v.search_text ~ ${len(args)}")
+        else:       # fast path: full-text index
             args.append(" & ".join(f"{t}:*" if p else t for t, p in terms))
             where.append(f"v.tsv @@ to_tsquery('simple', ${len(args)})")
-            if len(terms) > 1:
+            if len(terms) > 1:      # videos containing the words as an exact phrase come first
                 args.append(" ".join(t for t, _ in terms))
                 order = f"(v.tsv @@ phraseto_tsquery('simple', ${len(args)})) DESC, " + order
-
     if tags:
         args.append(tags)
         where.append(f"v.hashtags @> ${len(args)}::text[]")
-
     sql = _COLUMNS + (" WHERE " + " AND ".join(where) if where else "")
     args += [limit + 1, offset]
     sql += f" ORDER BY {order} LIMIT ${len(args) - 1} OFFSET ${len(args)}"
@@ -306,17 +299,16 @@ async def _query(tags, terms, limit, offset, use_partial=False):
 
 
 async def search(q, limit, offset):
-    """Exact full-text search first, falling back to partial matching on search_text and title."""
+    """Whole-word search. '#tag' = exact hashtag, 'word*' = prefix. Empty query = newest videos.
+    Returns (rows, has_more)."""
     tags, terms = parse_query(q)
     try:
-        rows = await _query(tags, terms, limit, offset, use_partial=False)
+        rows = await _query(tags, terms, limit, offset, regex=False)
     except asyncpg.PostgresError as exc:
         log.warning("Full-text search failed (%s), using fallback", exc)
         rows = []
-
-    if not rows and terms:
-        rows = await _query(tags, terms, limit, offset, use_partial=True)
-
+    if not rows and terms and offset == 0:
+        rows = await _query(tags, terms, limit, offset, regex=True)
     return rows[:limit], len(rows) > limit
 
 
@@ -336,3 +328,21 @@ async def set_grid(user_id, grid):
     await _run("execute",
                "INSERT INTO tvs_users (user_id, grid) VALUES ($1,$2) "
                "ON CONFLICT (user_id) DO UPDATE SET grid = EXCLUDED.grid", user_id, grid)
+
+
+# ---------------- forum topics ----------------
+async def set_topic(chat_id, topic_id, title):
+    await _run("execute",
+               "INSERT INTO tvs_topics (chat_id, topic_id, title) VALUES ($1,$2,$3) "
+               "ON CONFLICT (chat_id, topic_id) DO UPDATE SET title = EXCLUDED.title", chat_id, topic_id, title)
+
+
+async def all_topics():
+    return await _run("fetch", "SELECT chat_id, topic_id, title FROM tvs_topics")
+
+
+async def topic_stats(chat_id):
+    return await _run(
+        "fetch",
+        "SELECT topic_title AS topic, count(*) AS n FROM tvs_videos WHERE chat_id=$1 "
+        "GROUP BY topic_title ORDER BY n DESC LIMIT 60", chat_id)

@@ -9,6 +9,7 @@ from telethon.sessions import StringSession
 import config  # exits with a clear message if a variable is missing
 import commands
 import db
+import indexer
 import inline
 import web
 
@@ -20,6 +21,7 @@ async def main():
     runner = await web.start()  # open the port first so Render sees the service as alive
     try:
         await db.init()
+        await indexer.load_state()
 
         bot = TelegramClient(StringSession(), config.API_ID, config.API_HASH)
         await bot.start(bot_token=config.BOT_TOKEN)
