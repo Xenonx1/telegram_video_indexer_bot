@@ -111,3 +111,61 @@ def fmt_size(n):
         if n < 1024 or unit == "TB":
             return f"{int(n)} B" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
+
+
+# ---------------- scenes / timestamps ----------------
+def parse_ts(value):
+    """'03:12', '1:03:12', '03:12.5', '75' or 75 -> whole seconds, or None."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return max(int(value), 0)
+    text = str(value).strip().lower()
+    m = re.fullmatch(r"(?:(\d+):)?(\d{1,3}):(\d{1,2})(?:[.,]\d+)?", text)
+    if m:
+        h, mi, se = int(m.group(1) or 0), int(m.group(2)), int(m.group(3))
+        return h * 3600 + mi * 60 + se
+    m = re.fullmatch(r"(\d+)(?:[.,]\d+)?s?", text)
+    return int(m.group(1)) if m else None
+
+
+def fmt_ts(seconds):
+    """75 -> '01:15', 3725 -> '1:02:05' (Telegram turns these into tappable timestamps in captions)."""
+    seconds = max(int(seconds or 0), 0)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def norm_tags(raw, limit=8):
+    """Search tags from the model: lowercase, no '#', words joined by '_', no duplicates."""
+    tags = []
+    for item in raw if isinstance(raw, list) else []:
+        tag = slug(str(item), 30)
+        if tag and tag not in tags:
+            tags.append(tag)
+    return tags[:limit]
+
+
+def seg_search_text(speech, visual, tags):
+    return " ".join(tokenize(" ".join([speech or "", visual or "", " ".join(tags or [])])))
+
+
+def seg_summary(seg, limit=140):
+    """Short text for a scene: what happens, and what is said."""
+    parts = []
+    if seg.get("visual_action"):
+        parts.append(seg["visual_action"].strip())
+    if seg.get("transcript_text"):
+        parts.append("\u201c" + seg["transcript_text"].strip() + "\u201d")
+    text = " ".join(parts)
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+
+
+def msg_link(chat_id, msg_id, topic_id=None, sec=None):
+    """t.me link to a message in a supergroup/channel (works for members). '' if not possible."""
+    if chat_id > -1000000000000:
+        return ""
+    cid = -chat_id - 1000000000000
+    path = f"{cid}/{topic_id}/{msg_id}" if topic_id and topic_id != 1 else f"{cid}/{msg_id}"
+    return f"https://t.me/c/{path}" + (f"?t={int(sec)}" if sec else "")

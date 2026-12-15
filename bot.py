@@ -9,6 +9,8 @@ from telethon.sessions import StringSession
 import config  # exits with a clear message if a variable is missing
 import commands
 import db
+import deep
+import deepcmds
 import indexer
 import inline
 import web
@@ -44,9 +46,11 @@ async def main():
                 log.warning("User session failed (%s): /index is disabled.", exc)
                 user = None
 
-        state = {"chat_ids": await db.chat_ids(), "jobs": {}}
+        state = {"chat_ids": await db.chat_ids(), "jobs": {}, "deep_auto": await db.deep_auto_chats()}
         inline.register(bot)
         resume_jobs = commands.register(bot, user, state, me.username)
+        deepcmds.register(bot, user, state, me.username)
+        state["deep_task"] = asyncio.create_task(deep.worker(bot, user))   # scene queue, runs in the background
 
         log.info("Ready as @%s, searching %s chats, old-video indexing %s",
                  me.username, len(state["chat_ids"]), "on" if user else "off")

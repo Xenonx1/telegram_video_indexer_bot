@@ -10,7 +10,7 @@ from telethon.tl import functions
 
 import config
 import db
-from utils import fmt_dur, fmt_size, slug
+from utils import fmt_dur, fmt_size, fmt_ts, seg_summary, slug
 
 log = logging.getLogger("inline")
 
@@ -22,6 +22,8 @@ _doc_cache = {}      # (chat_id, msg_id) -> (time, InputDocument, streamable)
 _peer_cache = {}     # chat_id -> input peer
 _grid_cache = {}     # user_id -> bool
 _fresh_tried = {}    # chat_id -> time of the last forced re-resolve
+_bad = {}            # chat_id -> (time, reason) for chats that could not be read recently
+BAD_TTL = 120        # seconds a failing chat is skipped, to avoid Telegram flood waits
 
 
 async def _peer(bot, chat_id, fresh):
@@ -73,6 +75,10 @@ async def _fresh_documents(bot, rows, found, problems):
             need[r["chat_id"]].append(r)
 
     async def fetch(chat_id, items):
+        bad = _bad.get(chat_id)
+        if bad and time.time() - bad[0] < BAD_TTL:
+            problems[chat_id] = bad[1]
+            return
         ids = [i["msg_id"] for i in items]
         msgs = []
         for fresh in (False, True):
@@ -88,6 +94,7 @@ async def _fresh_documents(bot, rows, found, problems):
                             chat_id, type(exc).__name__, exc)
                 _peer_cache.pop(chat_id, None)
                 problems[chat_id] = type(exc).__name__.replace("Error", "")
+                _bad[chat_id] = (time.time(), problems[chat_id])
                 return
             if any(m is not None and getattr(m, "document", None) for m in msgs):
                 break
@@ -107,20 +114,30 @@ async def _fresh_documents(bot, rows, found, problems):
             log.warning("Chat %s: the chat opened but none of %s video messages were found "
                         "(bot not admin / privacy mode, or messages deleted)", chat_id, len(items))
             problems[chat_id] = "messages not found"
+            _bad[chat_id] = (time.time(), problems[chat_id])
+        else:
+            _bad.pop(chat_id, None)
 
     await asyncio.gather(*(fetch(c, items) for c, items in need.items()))
     if len(_doc_cache) > 3000:
         _doc_cache.clear()
 
 
-def _description(row):
+def _description(row, segs=()):
     auto = {slug(row["chat_title"] or ""), slug(row["topic_title"] or "")}    # group/topic tags are shown as names
     tags = " ".join("#" + t for t in [t for t in row["hashtags"] if t not in auto][:3])
     where = row["chat_title"] or ""
     if row["topic_title"]:
         where = f"{where} / {row['topic_title']}" if where else row["topic_title"]
-    parts = [fmt_dur(row["duration"]), fmt_size(row["size"]), where, tags]
-    return " · ".join(p for p in parts if p)
+    scene = f"{fmt_ts(segs[0]['start_sec'])}\u2013{fmt_ts(segs[0]['end_sec'])} {seg_summary(segs[0], 110)}" if segs else ""
+    parts = [scene, fmt_dur(row["duration"]), fmt_size(row["size"]), where, tags]
+    return " \u00b7 ".join(p for p in parts if p)
+
+
+def _caption(row, segs):
+    """Text sent with the video. Telegram makes the MM:SS timestamps tappable (the video jumps there)."""
+    lines = [row["title"]] + [f"{fmt_ts(g['start_sec'])}\u2013{fmt_ts(g['end_sec'])} {seg_summary(g, 160)}" for g in segs[:3]]
+    return "\n".join(lines)[:1000]
 
 
 def _notice(title, text):
@@ -129,7 +146,8 @@ def _notice(title, text):
         send_message=types.InputBotInlineMessageText(message=f"{title}\n{text}", no_webpage=True))
 
 
-def _video_results(rows, found, force_file):
+def _video_results(rows, found, force_file, segs=None):
+    segs = segs or {}
     results = []
     for r in rows:
         hit = found.get(r["id"])
@@ -140,9 +158,9 @@ def _video_results(rows, found, force_file):
             id=f"v{r['id']}",
             type="video" if streamable and not force_file else "file",
             document=doc,
-            send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None),
+            send_message=types.InputBotInlineMessageMediaAuto(message=_caption(r, segs.get(r["id"], [])), entities=None),
             title=r["title"],
-            description=_description(r),
+            description=_description(r, segs.get(r["id"], [])),
         ))
     return results
 
@@ -172,6 +190,7 @@ async def _answer(bot, event, user_id):
         offset = 0
 
     rows, more = await db.search(event.text, PAGE, offset)
+    segs = await db.matching_segments([r["id"] for r in rows], event.text)
     found, problems = {}, {}
     try:
         await asyncio.wait_for(_fresh_documents(bot, rows, found, problems), FETCH_TIMEOUT)
@@ -180,7 +199,7 @@ async def _answer(bot, event, user_id):
     grid = await get_grid(user_id)
 
     notice_only = False
-    results = _video_results(rows, found, force_file=False)
+    results = _video_results(rows, found, force_file=False, segs=segs)
     if rows and not results and user_id in config.ADMIN_IDS:
         reasons = {}
         for r in rows:
@@ -212,4 +231,4 @@ async def _answer(bot, event, user_id):
         # Telegram refused something in the list (for example a video type it does not accept).
         # Retry with plain file results in list layout, which it always accepts.
         log.warning("Telegram rejected the results for %r (%s); retrying as plain files", event.text, exc)
-        await send(_video_results(rows, found, force_file=True), False)
+        await send(_video_results(rows, found, force_file=True, segs=segs), False)

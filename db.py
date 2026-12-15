@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import asyncpg
 
 import config
-from utils import make_fp, parse_query, slug, tokenize
+from utils import make_fp, parse_query, seg_search_text, slug, tokenize
 
 log = logging.getLogger("db")
 pool = None
@@ -49,6 +49,42 @@ ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS tsv tsvector
 CREATE INDEX IF NOT EXISTS tvs_videos_posted_idx ON tvs_videos (posted_at DESC);
 CREATE INDEX IF NOT EXISTS tvs_videos_tsv_idx    ON tvs_videos USING GIN (tsv);
 CREATE INDEX IF NOT EXISTS tvs_videos_tags_idx   ON tvs_videos USING GIN (hashtags);
+
+ALTER TABLE tvs_chats ADD COLUMN IF NOT EXISTS deep_auto BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Scene index: timestamped speech + visual action per video. Deleting a video deletes its scenes.
+CREATE TABLE IF NOT EXISTS tvs_video_segments (
+    id              BIGSERIAL PRIMARY KEY,
+    video_id        BIGINT NOT NULL REFERENCES tvs_videos(id) ON DELETE CASCADE,
+    seg_no          INT NOT NULL,
+    start_sec       INT NOT NULL,
+    end_sec         INT NOT NULL,
+    transcript_text TEXT NOT NULL DEFAULT '',
+    visual_action   TEXT NOT NULL DEFAULT '',
+    tags            TEXT[] NOT NULL DEFAULT '{}',
+    search_text     TEXT NOT NULL DEFAULT '',
+    source          TEXT NOT NULL DEFAULT 'full',
+    tsv             tsvector GENERATED ALWAYS AS (to_tsvector('simple', search_text)) STORED,
+    UNIQUE (video_id, seg_no)
+);
+CREATE INDEX IF NOT EXISTS tvs_seg_tsv_idx  ON tvs_video_segments USING GIN (tsv);
+CREATE INDEX IF NOT EXISTS tvs_seg_tags_idx ON tvs_video_segments USING GIN (tags);
+
+-- Queue of videos waiting for scene analysis. One row per video, so a video is never analysed twice.
+CREATE TABLE IF NOT EXISTS tvs_deep_jobs (
+    video_id     BIGINT PRIMARY KEY REFERENCES tvs_videos(id) ON DELETE CASCADE,
+    status       TEXT NOT NULL DEFAULT 'pending',   -- pending | running | done | partial | failed | skipped
+    attempts     INT NOT NULL DEFAULT 0,
+    error        TEXT,
+    mode         TEXT,                              -- full | speech | fallback
+    segments     INT NOT NULL DEFAULT 0,
+    requested_by BIGINT,
+    queued_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at   TIMESTAMPTZ,
+    heartbeat    TIMESTAMPTZ,
+    finished_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS tvs_deep_status_idx ON tvs_deep_jobs (status, queued_at);
 
 CREATE TABLE IF NOT EXISTS tvs_users (
     user_id BIGINT PRIMARY KEY,
@@ -306,15 +342,21 @@ async def _query(tags, terms, limit, offset, regex):
             for tok, prefix in terms:
                 args.append(r"\m" + tok + ("" if prefix else r"\M"))
                 where.append(f"v.search_text ~ ${len(args)}")
-        else:       # fast path: full-text index
+        else:       # fast path: full-text index, on the video text and on its scenes
             args.append(" & ".join(f"{t}:*" if p else t for t, p in terms))
-            where.append(f"v.tsv @@ to_tsquery('simple', ${len(args)})")
+            n = len(args)
+            where.append(
+                f"v.id IN (SELECT id FROM tvs_videos WHERE tsv @@ to_tsquery('simple', ${n}) "
+                f"UNION ALL SELECT video_id FROM tvs_video_segments WHERE tsv @@ to_tsquery('simple', ${n}))")
             if len(terms) > 1:      # videos containing the words as an exact phrase come first
                 args.append(" ".join(t for t, _ in terms))
                 order = f"(v.tsv @@ phraseto_tsquery('simple', ${len(args)})) DESC, " + order
     if tags:
         args.append(tags)
-        where.append(f"v.hashtags @> ${len(args)}::text[]")
+        n = len(args)
+        where.append(
+            f"v.id IN (SELECT id FROM tvs_videos WHERE hashtags @> ${n}::text[] "
+            f"UNION ALL SELECT video_id FROM tvs_video_segments WHERE tags @> ${n}::text[])")
     sql = _COLUMNS + (" WHERE " + " AND ".join(where) if where else "")
     args += [limit + 1, offset]
     sql += f" ORDER BY {order} LIMIT ${len(args) - 1} OFFSET ${len(args)}"
@@ -369,3 +411,142 @@ async def topic_stats(chat_id):
         "fetch",
         "SELECT topic_title AS topic, count(*) AS n FROM tvs_videos WHERE chat_id=$1 "
         "GROUP BY topic_title ORDER BY n DESC LIMIT 60", chat_id)
+
+
+# ---------------- scenes ----------------
+async def matching_segments(video_ids, q, per_video=3):
+    """Scenes of the given videos that match the search. Returns {video_id: [scene, ...]} best first."""
+    tags, terms = parse_query(q)
+    if not video_ids or not (tags or terms):
+        return {}
+    args, conds, rank = [list(video_ids)], [], "0"
+    if terms:
+        args.append(" & ".join(f"{t}:*" if p else t for t, p in terms))
+        conds.append(f"s.tsv @@ to_tsquery('simple', ${len(args)})")
+        rank = f"ts_rank(s.tsv, to_tsquery('simple', ${len(args)}))"
+    if tags:
+        args.append(tags)
+        conds.append(f"s.tags @> ${len(args)}::text[]")
+    args.append(per_video)
+    sql = (
+        "SELECT * FROM (SELECT s.video_id, s.seg_no, s.start_sec, s.end_sec, s.transcript_text, s.visual_action, "
+        f"row_number() OVER (PARTITION BY s.video_id ORDER BY {rank} DESC, s.start_sec) AS rn "
+        "FROM tvs_video_segments s WHERE s.video_id = ANY($1::bigint[]) AND " + " AND ".join(conds) +
+        f") t WHERE rn <= ${len(args)} ORDER BY video_id, rn")
+    out = {}
+    for r in await _run("fetch", sql, *args):
+        out.setdefault(r["video_id"], []).append(dict(r))
+    return out
+
+
+_INSERT_SEGMENTS = """
+INSERT INTO tvs_video_segments (video_id, seg_no, start_sec, end_sec, transcript_text, visual_action, tags, search_text, source)
+SELECT $1, x.seg_no, x.start_sec, x.end_sec, x.transcript_text, x.visual_action,
+       COALESCE(string_to_array(NULLIF(x.tags, ''), ' '), '{}'::text[]), x.search_text, x.source
+FROM jsonb_to_recordset($2::jsonb) AS x(seg_no int, start_sec int, end_sec int, transcript_text text,
+                                        visual_action text, tags text, search_text text, source text)
+"""
+
+
+async def save_segments(video_id, segments, source):
+    """Replace all scenes of a video (all or nothing)."""
+    payload = json.dumps([{
+        "seg_no": i, "start_sec": g["start"], "end_sec": g["end"], "transcript_text": g["speech"],
+        "visual_action": g["visual"], "tags": " ".join(g["tags"]),
+        "search_text": seg_search_text(g["speech"], g["visual"], g["tags"]), "source": source,
+    } for i, g in enumerate(segments)])
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute("DELETE FROM tvs_video_segments WHERE video_id=$1", video_id)
+            if segments:
+                await con.execute(_INSERT_SEGMENTS, video_id, payload)
+
+
+# ---------------- scene-analysis queue ----------------
+async def video_row(video_id):
+    return await _run("fetchrow", "SELECT v.*, c.title AS chat_title FROM tvs_videos v "
+                                  "LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id WHERE v.id=$1", video_id)
+
+
+async def video_row_by_msg(chat_id, msg_id):
+    return await _run("fetchrow", "SELECT * FROM tvs_videos WHERE chat_id=$1 AND msg_id=$2", chat_id, msg_id)
+
+
+async def video_row_by_fp(fp):
+    return await _run("fetchrow", "SELECT * FROM tvs_videos WHERE fp=$1", fp)
+
+
+async def enqueue_deep(video_ids, requested_by=None, force=False):
+    """Queue videos for scene analysis. A video that is already queued/analysed is NOT queued again
+    (so no duplicate API calls), unless force=True. Returns how many were queued."""
+    ids = list(video_ids)
+    if not ids:
+        return 0
+    if force:
+        rows = await _run(
+            "fetch",
+            "INSERT INTO tvs_deep_jobs (video_id, requested_by) SELECT unnest($1::bigint[]), $2 "
+            "ON CONFLICT (video_id) DO UPDATE SET status='pending', attempts=0, error=NULL, "
+            "requested_by=EXCLUDED.requested_by, queued_at=now(), finished_at=NULL "
+            "WHERE tvs_deep_jobs.status <> 'running' RETURNING video_id", ids, requested_by)
+    else:
+        rows = await _run(
+            "fetch",
+            "INSERT INTO tvs_deep_jobs (video_id, requested_by) SELECT unnest($1::bigint[]), $2 "
+            "ON CONFLICT (video_id) DO NOTHING RETURNING video_id", ids, requested_by)
+    return len(rows)
+
+
+async def claim_deep_job():
+    """Take the oldest pending job (atomic: two workers can never get the same one)."""
+    return await _run(
+        "fetchrow",
+        "UPDATE tvs_deep_jobs SET status='running', attempts=attempts+1, started_at=now(), heartbeat=now() "
+        "WHERE video_id = (SELECT video_id FROM tvs_deep_jobs WHERE status='pending' "
+        "ORDER BY queued_at, video_id LIMIT 1 FOR UPDATE SKIP LOCKED) "
+        "RETURNING video_id, attempts, requested_by")
+
+
+async def touch_deep_job(video_id):
+    await _run("execute", "UPDATE tvs_deep_jobs SET heartbeat=now() WHERE video_id=$1", video_id)
+
+
+async def finish_deep_job(video_id, status, error=None, mode=None, segments=0):
+    await _run(
+        "execute",
+        "UPDATE tvs_deep_jobs SET status=$2, error=$3, mode=$4, segments=$5, "
+        "finished_at = CASE WHEN $2 = 'pending' THEN NULL ELSE now() END WHERE video_id=$1",
+        video_id, status, (error or None) and error[:500], mode, segments)
+
+
+async def requeue_stale_deep_jobs():
+    """Jobs left 'running' by a process that died (no heartbeat for 5 minutes) go back to the queue."""
+    rows = await _run(
+        "fetch",
+        "UPDATE tvs_deep_jobs SET status='pending' WHERE status='running' "
+        "AND COALESCE(heartbeat, started_at) < now() - interval '5 minutes' RETURNING video_id")
+    return len(rows)
+
+
+async def deep_counts():
+    return {r["status"]: r["n"] for r in await _run("fetch", "SELECT status, count(*) AS n FROM tvs_deep_jobs GROUP BY status")}
+
+
+async def unanalyzed_videos(chat_id, limit):
+    rows = await _run(
+        "fetch",
+        "SELECT v.id FROM tvs_videos v LEFT JOIN tvs_deep_jobs j ON j.video_id = v.id "
+        "WHERE v.chat_id=$1 AND j.video_id IS NULL ORDER BY v.posted_at DESC LIMIT $2", chat_id, limit)
+    return [r["id"] for r in rows]
+
+
+async def set_deep_auto(chat_id, flag):
+    """chat_id=None sets it for all chats."""
+    if chat_id is None:
+        await _run("execute", "UPDATE tvs_chats SET deep_auto=$1", flag)
+    else:
+        await _run("execute", "UPDATE tvs_chats SET deep_auto=$2 WHERE chat_id=$1", chat_id, flag)
+
+
+async def deep_auto_chats():
+    return {r["chat_id"] for r in await _run("fetch", "SELECT chat_id FROM tvs_chats WHERE deep_auto")}

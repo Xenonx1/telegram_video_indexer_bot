@@ -25,6 +25,7 @@ _chat_titles = {}        # chat_id -> group title
 _topics = {}             # (chat_id, topic_id) -> topic title
 _forum = {}              # chat_id -> True if the supergroup has topics enabled
 _last_refresh = {}       # chat_id -> time of the last topic refresh
+_root_tried = {}         # (chat_id, topic_id) -> time we last tried to read the topic's first message
 
 
 # ---------------- group and topic names ----------------
@@ -63,6 +64,37 @@ async def _save_topic(chat_id, topic_id, title):
         await db.set_topic(chat_id, topic_id, title)
 
 
+def _topics_request(chat_id, offset_date, offset_id, offset_topic):
+    """The 'list forum topics' request lives in a different place depending on the Telethon version."""
+    from telethon.tl import functions
+    args = dict(offset_date=offset_date, offset_id=offset_id, offset_topic=offset_topic, limit=100)
+    if hasattr(functions.channels, "GetForumTopicsRequest"):
+        return functions.channels.GetForumTopicsRequest(channel=chat_id, **args)
+    if hasattr(functions.messages, "GetForumTopicsRequest"):
+        return functions.messages.GetForumTopicsRequest(peer=chat_id, **args)
+    return None
+
+
+async def _title_from_root(client, chat_id, topic_id):
+    """Fallback: a topic's first message is the service message that created it and carries its name."""
+    if topic_id == 1:
+        return "General"
+    key = (chat_id, topic_id)
+    if time.time() - _root_tried.get(key, 0) < REFRESH_EVERY:
+        return ""
+    _root_tried[key] = time.time()
+    try:
+        msg = await client.get_messages(chat_id, ids=topic_id)
+    except Exception as exc:  # noqa: BLE001
+        log.info("Could not read topic %s of chat %s: %s: %s", topic_id, chat_id, type(exc).__name__, exc)
+        return ""
+    action = getattr(msg, "action", None)
+    title = getattr(action, "title", "") if isinstance(action, MessageActionTopicCreate) else ""
+    if title:
+        await _save_topic(chat_id, topic_id, title)
+    return title or ""
+
+
 async def refresh_topics(client, chat_id, force=False):
     """Read all topic titles of a forum supergroup (at most once per REFRESH_EVERY seconds)."""
     now = time.time()
@@ -71,14 +103,15 @@ async def refresh_topics(client, chat_id, force=False):
     _last_refresh[chat_id] = now
     if not await _is_forum(client, chat_id):
         return
-    from telethon.tl import functions
     from telethon.tl.types import ForumTopic
     offset_date, offset_id, offset_topic = None, 0, 0
     try:
         for _ in range(30):
-            res = await client(functions.channels.GetForumTopicsRequest(
-                channel=chat_id, offset_date=offset_date, offset_id=offset_id,
-                offset_topic=offset_topic, limit=100))
+            req = _topics_request(chat_id, offset_date, offset_id, offset_topic)
+            if req is None:
+                log.info("This Telethon version has no topic-list request; reading topic names one by one")
+                return
+            res = await client(req)
             for t in res.topics:
                 if isinstance(t, ForumTopic):
                     await _save_topic(chat_id, t.id, t.title)
@@ -116,6 +149,8 @@ async def context_for(client, msg, chat_id):
         if not topic_title:
             await refresh_topics(client, chat_id)
             topic_title = _topics.get((chat_id, topic_id), "")
+        if not topic_title:
+            topic_title = await _title_from_root(client, chat_id, topic_id)
     return _chat_titles.get(chat_id, ""), topic_id, topic_title
 
 

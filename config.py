@@ -43,6 +43,22 @@ LOG_CHANNEL_ID = int(_log) if _log.lstrip("-").isdigit() else None
 PUBLIC_INLINE = _get("PUBLIC_INLINE").lower() in ("1", "true", "yes")  # let anyone search
 PORT = int(_get("PORT", "10000") or "10000")
 
+
+def _opt_int(name, default):
+    try:
+        return int(_get(name) or default)
+    except ValueError:
+        return default
+
+
+# Scene indexing (optional): speech + visual scenes with timestamps, analysed by the Gemini API
+GEMINI_API_KEY = _get("GEMINI_API_KEY")
+GEMINI_MODEL = _get("GEMINI_MODEL") or "gemini-flash-latest"
+DEEP_MAX_MINUTES = _opt_int("DEEP_MAX_MINUTES", 45)    # longer videos are skipped
+DEEP_MAX_MB = _opt_int("DEEP_MAX_MB", 1900)            # the Gemini Files API accepts 2 GB per file
+DEEP_BATCH = _opt_int("DEEP_BATCH", 25)                # videos queued by one "/deep words"
+SCENE_MAX = _opt_int("SCENE_MAX", 3)                   # videos sent by one "/scene words"
+
 if _problems:
     print("ERROR: fix these environment variables in Render > Environment:", file=sys.stderr)
     for p in _problems:

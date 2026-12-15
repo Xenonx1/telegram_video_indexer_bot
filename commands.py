@@ -9,6 +9,7 @@ from telethon.tl.types import Chat
 
 import config
 import db
+import deep
 import indexer
 import inline
 from utils import fmt_size, slug
@@ -35,9 +36,16 @@ HELP_ADMIN = (
     "/dialogs - list chats of the SESSION_STRING account\n"
     "/topics [id] - topics found in your supergroups, with their #tags\n"
     "/stats - totals\n"
+    "Scenes (speech + what happens, with timestamps; needs GEMINI_API_KEY):\n"
+    "/deep - reply to a video with this to index its scenes (also: /deep words)\n"
+    "/deepchat <id> [n] - scene-index the n newest videos of a chat\n"
+    "/deepauto on|off [id] - scene-index new videos automatically\n"
+    "/deepstatus, /deeppause, /deepresume\n"
+    "/scene <words> - get the video at the matching moment\n"
     "/mode grid|list - how results look"
 )
 HELP_USER = ("Type @{username} followed by words in any chat to search videos.\n"
+             "/scene <words> - get the video at the matching moment\n"
              "#tag = exact hashtag, word* = words starting with 'word'.\n"
              "/mode grid|list - how results look")
 NEEDS_SESSION = "This needs SESSION_STRING (a user account that is a member of the chat). Add it in Render > Environment."
@@ -85,6 +93,10 @@ def register(bot, user, state, username):
                 return
             if await indexer.index_message(event.message, event.chat_id, bot):
                 log.info("Indexed new video %s/%s", event.chat_id, event.message.id)
+                if event.chat_id in state.get("deep_auto", ()) and deep.enabled():
+                    row = await db.video_row_by_msg(event.chat_id, event.message.id)
+                    if row and await db.enqueue_deep([row["id"]]):
+                        deep.wake()
         except Exception:  # noqa: BLE001
             log.exception("Live indexing failed")
 
@@ -253,17 +265,18 @@ def register(bot, user, state, username):
         """For every added chat: can the bot open it, is it a member/admin, can it load videos?"""
         if not is_admin(event):
             return
-        rows = await db.list_chats()
+        rows = [dict(r) for r in await db.list_chats()]
+        rows += [{"chat_id": c, "title": "(not added)"} for c in await db.orphan_chats()]
         only = event.pattern_match.group(2)
         if only:
-            rows = [r for r in rows if r["chat_id"] == int(only)]
+            rows = [r for r in rows if r["chat_id"] == int(only)] or [{"chat_id": int(only), "title": "(unknown)"}]
         if not rows:
-            await event.respond("No such chat. Use /add first.")
+            await event.respond("No chats yet. Use /add first.")
             return
         await event.respond(f"Checking {len(rows)} chat(s) as @{username}...")
         lines = []
         for r in rows:
-            cid, name = r["chat_id"], r["title"]
+            cid, name = r["chat_id"], f"{r['title'] or '(no name)'} [{r['chat_id']}]"
             try:
                 peer = await bot.get_input_entity(cid)
             except Exception as exc:  # noqa: BLE001

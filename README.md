@@ -1,6 +1,21 @@
-# Telegram Video Search (inline bot) - v2.4
+# Telegram Video Search (inline bot) - v3.0
 
 Type `@yourbot some words` in any Telegram chat and pick a video. Results come from the channels/groups you add, as a list or a thumbnail grid.
+
+## Scenes: find a moment, get the video at that time
+
+Optional. Needs a free Gemini API key (https://aistudio.google.com/apikey) in the Render variable `GEMINI_API_KEY`.
+Optional variables: `GEMINI_MODEL` (default `gemini-flash-latest`), `DEEP_MAX_MINUTES` (default 45, longer videos are skipped), `DEEP_MAX_MB` (default 1900), `DEEP_BATCH` (default 25), `SCENE_MAX` (default 3).
+
+1. Index the scenes of some videos (the normal title/group/topic search keeps working instantly without this):
+   - reply to a video with `/deep` (in a chat where the bot is admin)
+   - `/deep words` queues the videos matching those words, `/deepchat <id> [n]` the n newest videos of a chat
+   - `/deepauto on` (or `/deepauto on <id>`) analyses every new video automatically; `/deepauto off` stops it
+   - `/deepstatus`, `/deeppause`, `/deepresume`
+2. Ask for a moment: send the bot `/scene words`, for example `/scene she hugs him in the kitchen`. It sends the matching video so that it starts at that time (if Telegram allows it), otherwise with the timestamp in the caption, which you can tap.
+3. Inline search (`@yourbot words`) now also searches the speech, the visual action and the tags of the scenes. The result shows the matching time and a short summary, and the sent video carries the timestamps in its caption.
+
+How it works: the video is streamed from Telegram to Google in 8 MB pieces (nothing is stored on Render), analysed there, and the Google copy is deleted afterwards. Each video is analysed only once. If the model refuses a video, the bot retries with speech only, and then stores a timestamp marker every minute. Uploads count as outbound traffic of your Render service.
 
 ## Searching
 
