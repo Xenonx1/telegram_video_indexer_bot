@@ -330,7 +330,8 @@ async def _extract_audio_mp3(client, msg, row):
         if proc.returncode != 0:
             raise Fatal(f"ffmpeg audio extraction failed: {stderr.decode(errors='ignore')[:200]}")
 
-        audio_bytes = open(aud_path, "rb").read()
+        with open(aud_path, "rb") as af_read:
+            audio_bytes = af_read.read()
         if len(audio_bytes) > GROQ_MAX_BYTES:
             raise Skip(f"extracted audio too big for Groq ({len(audio_bytes) // (1024 * 1024)} MB > 24 MB)")
         return audio_bytes, "audio.mp3", "audio/mpeg"
@@ -501,5 +502,4 @@ async def _notify(bot, user_id, text):
             pass
 
 
-async def _run_job(http, bot, user, job):
-    video_id, at
+async def _run_job(ht
