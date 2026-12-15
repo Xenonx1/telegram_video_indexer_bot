@@ -58,6 +58,14 @@ DEEP_MAX_MINUTES = _opt_int("DEEP_MAX_MINUTES", 45)    # longer videos are skipp
 DEEP_MAX_MB = _opt_int("DEEP_MAX_MB", 1900)            # the Gemini Files API accepts 2 GB per file
 DEEP_BATCH = _opt_int("DEEP_BATCH", 25)                # videos queued by one "/deep words"
 SCENE_MAX = _opt_int("SCENE_MAX", 3)                   # videos sent by one "/scene words"
+DEEP_PROVIDER = os.getenv("DEEP_PROVIDER", "auto").strip().lower()  # "auto" or "groq"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL",
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition:free",
+).strip()
 
 if _problems:
     print("ERROR: fix these environment variables in Render > Environment:", file=sys.stderr)
