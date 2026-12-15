@@ -502,4 +502,74 @@ async def _notify(bot, user_id, text):
             pass
 
 
-async def _run_job(ht
+async def _run_job(http, bot, user, job):
+    video_id, attempts = job["video_id"], job["attempts"]
+    _state["current"] = video_id
+    beat = asyncio.create_task(_heartbeat(video_id))
+    message = None
+    try:
+        row, state, mode, count, note = await process(http, bot, user, video_id)
+        await db.finish_deep_job(video_id, state, note, mode, count)
+        label = {
+            "full": "speech and scenes",
+            "speech": "speech only (scenes were refused)",
+            "groq": "uncensored speech transcript (Groq Whisper)",
+            "fallback": "timestamp markers only (nothing could be analysed)",
+        }.get(mode, mode)
+        message = f"Scenes indexed: {row['title']}\n{count} segments, {label}."
+    except Skip as exc:
+        await db.finish_deep_job(video_id, "skipped", str(exc))
+        message = f"Skipped video {video_id}: {exc}"
+    except RetryLater as exc:
+        if attempts >= MAX_JOB_TRIES:
+            await db.finish_deep_job(video_id, "failed", str(exc))
+            message = f"Scene indexing failed for video {video_id}: {exc}"
+        else:
+            log.warning("Video %s will be retried: %s", video_id, exc)
+            await db.finish_deep_job(video_id, "pending", str(exc))
+            await asyncio.sleep(30 * attempts)       # back off (rate limits)
+    except Fatal as exc:
+        await db.finish_deep_job(video_id, "failed", str(exc))
+        message = f"Scene indexing failed for video {video_id}: {exc}"
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Scene indexing crashed for video %s", video_id)
+        failed = attempts >= MAX_JOB_TRIES
+        await db.finish_deep_job(video_id, "failed" if failed else "pending", f"{type(exc).__name__}: {exc}")
+        if failed:
+            message = f"Scene indexing failed for video {video_id}: {type(exc).__name__}"
+        else:
+            await asyncio.sleep(20)
+    finally:
+        beat.cancel()
+        _state["current"] = None
+    if message:
+        await _notify(bot, job["requested_by"], message)
+
+
+async def worker(bot, user):
+    """Runs forever in the background: one video at a time."""
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=600)
+    async with aiohttp.ClientSession(timeout=timeout) as http:
+        try:
+            await db.requeue_stale_deep_jobs()
+        except Exception:  # noqa: BLE001
+            log.exception("Could not requeue stale jobs")
+        while True:
+            _wake.clear()                       # clear first, so a wake-up during the next lines is not lost
+            try:
+                if _state["paused"] or not enabled():
+                    await _wake.wait()
+                    continue
+                job = await db.claim_deep_job()
+                if not job:
+                    await _wake.wait()          # no polling: the database can sleep while the queue is empty
+                    continue
+                await _run_job(http, bot, user, job)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("Scene worker error")
+                await asyncio.sleep(30)
+
