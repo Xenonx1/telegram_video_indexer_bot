@@ -46,6 +46,7 @@ async def main():
                 log.warning("User session failed (%s): /index is disabled.", exc)
                 user = None
 
+        indexer.set_user(user)
         state = {"chat_ids": await db.chat_ids(), "jobs": {}, "deep_auto": await db.deep_auto_chats()}
         inline.register(bot)
         resume_jobs = commands.register(bot, user, state, me.username)

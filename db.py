@@ -402,6 +402,27 @@ async def set_topic(chat_id, topic_id, title):
                "ON CONFLICT (chat_id, topic_id) DO UPDATE SET title = EXCLUDED.title", chat_id, topic_id, title)
 
 
+async def apply_topic_title(chat_id, topic_id, title):
+    """Give a topic's videos its current name: column, #tag and search words."""
+    if not title:
+        return
+    tag, words = slug(title), " ".join(tokenize(title))
+    olds = await _run(
+        "fetch",
+        "SELECT DISTINCT topic_title FROM tvs_videos WHERE chat_id=$1 AND topic_id=$2 AND topic_title <> $3",
+        chat_id, topic_id, title)
+    for r in olds:
+        old = r["topic_title"]
+        await _run(
+            "execute",
+            "UPDATE tvs_videos SET topic_title=$4, "
+            "hashtags = CASE WHEN $5::text = '' THEN array_remove(hashtags, $6::text) "
+            "ELSE array_append(array_remove(array_remove(hashtags, $6::text), $5::text), $5::text) END, "
+            "search_text = search_text || ' ' || $7::text "
+            "WHERE chat_id=$1 AND topic_id=$2 AND topic_title=$3",
+            chat_id, topic_id, old, title, tag, slug(old), words)
+
+
 async def all_topics():
     return await _run("fetch", "SELECT chat_id, topic_id, title FROM tvs_topics")
 

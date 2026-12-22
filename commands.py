@@ -5,7 +5,7 @@ import time
 
 from telethon import events
 from telethon import utils as tl_utils
-from telethon.tl.types import Chat
+from telethon.tl.types import Chat, MessageService, UpdateNewChannelMessage
 
 import config
 import db
@@ -89,8 +89,6 @@ def register(bot, user, state, username):
     @bot.on(events.NewMessage(func=lambda e: e.chat_id in state["chat_ids"]))
     async def on_new_message(event):
         try:
-            if await indexer.handle_topic_service(event.message, event.chat_id):
-                return
             if await indexer.index_message(event.message, event.chat_id, bot):
                 log.info("Indexed new video %s/%s", event.chat_id, event.message.id)
                 if event.chat_id in state.get("deep_auto", ()) and deep.enabled():
@@ -99,6 +97,19 @@ def register(bot, user, state, username):
                         deep.wake()
         except Exception:  # noqa: BLE001
             log.exception("Live indexing failed")
+
+    # NewMessage skips service messages, so topic create/rename needs the raw update
+    @bot.on(events.Raw(types=UpdateNewChannelMessage))
+    async def on_topic_change(update):
+        try:
+            msg = update.message
+            if not isinstance(msg, MessageService):
+                return
+            chat_id = tl_utils.get_peer_id(msg.peer_id)
+            if chat_id in state["chat_ids"]:
+                await indexer.handle_topic_service(msg, chat_id)
+        except Exception:  # noqa: BLE001
+            log.exception("Topic update failed")
 
     @bot.on(events.MessageDeleted(func=lambda e: e.chat_id in state["chat_ids"]))
     async def on_deleted(event):

@@ -26,6 +26,7 @@ _topics = {}             # (chat_id, topic_id) -> topic title
 _forum = {}              # chat_id -> True if the supergroup has topics enabled
 _last_refresh = {}       # chat_id -> time of the last topic refresh
 _root_tried = {}         # (chat_id, topic_id) -> time we last tried to read the topic's first message
+_user = None             # user account, if any: it can list topics with their current names
 
 
 # ---------------- group and topic names ----------------
@@ -34,6 +35,13 @@ async def load_state():
         _chat_titles[r["chat_id"]] = r["title"]
     for r in await db.all_topics():
         _topics[(r["chat_id"], r["topic_id"])] = r["title"]
+        # repair videos that were saved before their topic's name was known
+        await db.apply_topic_title(r["chat_id"], r["topic_id"], r["title"])
+
+
+def set_user(user):
+    global _user
+    _user = user
 
 
 def set_chat_title(chat_id, title):
@@ -62,6 +70,7 @@ async def _save_topic(chat_id, topic_id, title):
     if title and _topics.get((chat_id, topic_id)) != title:
         _topics[(chat_id, topic_id)] = title
         await db.set_topic(chat_id, topic_id, title)
+        await db.apply_topic_title(chat_id, topic_id, title)   # also covers renames
 
 
 def _topics_request(chat_id, offset_date, offset_id, offset_topic):
@@ -147,7 +156,7 @@ async def context_for(client, msg, chat_id):
     if topic_id is not None:
         topic_title = _topics.get((chat_id, topic_id), "")
         if not topic_title:
-            await refresh_topics(client, chat_id)
+            await refresh_topics(_user or client, chat_id)
             topic_title = _topics.get((chat_id, topic_id), "")
         if not topic_title:
             topic_title = await _title_from_root(client, chat_id, topic_id)
