@@ -174,6 +174,31 @@ def register(bot, user, state, username):
             "New videos are indexed automatically. (Old videos need SESSION_STRING and /index.)"
         await event.respond(f"Added: {title} ({chat_id})\n{extra}")
 
+    @bot.on(events.NewMessage(pattern=r"^/migrate(@\w+)?$", func=lambda e: e.is_private))
+    async def migrate_cmd(event):
+        if not is_admin(event):
+            return
+        if not config.MONGODB_URL:
+            await event.respond("Set MONGODB_URL first.")
+            return
+        if state.get("migrating"):
+            await event.respond("A migration is already running.")
+            return
+        state["migrating"] = True
+        await event.respond("Migration started...")
+        try:
+            import migrate
+            result = await migrate.run(event.respond)
+            state["chat_ids"].update(await db.chat_ids())
+            await indexer.load_state()
+            await event.respond(result)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Migration failed")
+            await event.respond(f"Migration stopped: {type(exc).__name__}: {str(exc)[:300]}\n"
+                                "Fix it and send /migrate again.")
+        finally:
+            state["migrating"] = False
+
     @bot.on(events.NewMessage(pattern=r"^/chats(@\w+)?$", func=lambda e: e.is_private))
     async def chats_cmd(event):
         if not is_admin(event):

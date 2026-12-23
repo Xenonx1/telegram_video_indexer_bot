@@ -7,7 +7,7 @@ from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 import config
-from utils import parse_query, seg_search_text, slug, tokenize
+from utils import make_fp, parse_query, seg_search_text, slug, tokenize
 
 log = logging.getLogger("db")
 client = None
