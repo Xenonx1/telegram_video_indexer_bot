@@ -28,7 +28,12 @@ def _number(name, value):
 API_ID = _number("API_ID", _required("API_ID"))
 API_HASH = _required("API_HASH")
 BOT_TOKEN = _required("BOT_TOKEN")
-DATABASE_URL = _required("DATABASE_URL")
+DATABASE_URL = _get("DATABASE_URL")            # PostgreSQL (Neon)
+MONGODB_URL = _get("MONGODB_URL")              # MongoDB; used instead of DATABASE_URL when set
+if not MONGODB_URL and DATABASE_URL.startswith("mongodb"):
+    MONGODB_URL = DATABASE_URL
+if not (DATABASE_URL or MONGODB_URL):
+    _problems.append("set MONGODB_URL or DATABASE_URL")
 
 # Your Telegram user ID(s), comma separated. Admins can add chats and use all commands.
 ADMIN_IDS = set()
