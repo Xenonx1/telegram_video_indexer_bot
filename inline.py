@@ -10,6 +10,7 @@ from telethon.tl import functions
 
 import config
 import db
+import mirror
 from utils import fmt_dur, fmt_size, fmt_ts, seg_summary, slug
 
 log = logging.getLogger("inline")
@@ -98,6 +99,7 @@ async def _fresh_documents(bot, rows, found, problems):
                 return
             if any(m is not None and getattr(m, "document", None) for m in msgs):
                 break
+        msgs = await mirror.fill(bot, chat_id, ids, msgs)
         gone = []
         any_ok = any(m is not None and getattr(m, "document", None) for m in msgs)
         for item, msg in zip(items, msgs):
@@ -107,9 +109,13 @@ async def _fresh_documents(bot, rows, found, problems):
                 _doc_cache[(chat_id, item["msg_id"])] = (time.time(), doc, streamable)
                 found[item["id"]] = (doc, streamable)
             elif any_ok:
-                gone.append(item["id"])  # the chat is readable, so this message was deleted
+                gone.append(item)
         if gone:
-            await db.delete_by_ids(gone)
+            # "not found" by the bot does not prove deletion, so confirm before removing from the index
+            deleted = await mirror.really_gone(chat_id, [i["msg_id"] for i in gone])
+            drop = [i["id"] for i in gone if i["msg_id"] in deleted]
+            if drop:
+                await db.delete_by_ids(drop)
         if not any_ok:
             log.warning("Chat %s: the chat opened but none of %s video messages were found "
                         "(bot not admin / privacy mode, or messages deleted)", chat_id, len(items))

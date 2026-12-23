@@ -40,6 +40,8 @@ for _part in _required("ADMIN_ID").split(","):
 SESSION_STRING = _get("SESSION_STRING")          # only needed for /index (old videos)
 _log = _get("LOG_CHANNEL_ID")
 LOG_CHANNEL_ID = int(_log) if _log.lstrip("-").isdigit() else None
+_mirror = _get("MIRROR_CHANNEL_ID")           # private channel for videos the bot cannot open
+MIRROR_CHANNEL_ID = int(_mirror) if _mirror.lstrip("-").isdigit() else None
 PUBLIC_INLINE = _get("PUBLIC_INLINE").lower() in ("1", "true", "yes")  # let anyone search
 PORT = int(_get("PORT", "10000") or "10000")
 
