@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import asyncpg
 
 import config
-from utils import make_fp, parse_query, seg_search_text, slug, tokenize
+from utils import make_fp, parse_query, seg_search_text, slug, tokenize, split_image_query
 
 log = logging.getLogger("db")
 pool = None
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS tvs_chats (
     title    TEXT NOT NULL DEFAULT '',
     added_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE tvs_chats ADD COLUMN IF NOT EXISTS cp_photo BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tvs_chats ADD COLUMN IF NOT EXISTS cp_video BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tvs_chats ADD COLUMN IF NOT EXISTS cp_doc   BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tvs_chats ADD COLUMN IF NOT EXISTS indexing BOOLEAN NOT NULL DEFAULT FALSE;
@@ -248,18 +249,19 @@ async def chat_ids():
 
 # ---------------- indexing progress ----------------
 async def get_checkpoints(chat_id):
-    row = await _run("fetchrow", "SELECT cp_video, cp_doc FROM tvs_chats WHERE chat_id=$1", chat_id)
-    return {"cp_video": row["cp_video"] if row else 0, "cp_doc": row["cp_doc"] if row else 0}
+    row = await _run("fetchrow", "SELECT cp_video, cp_doc, cp_photo FROM tvs_chats WHERE chat_id=$1", chat_id)
+    return {"cp_video": row["cp_video"] if row else 0, "cp_doc": row["cp_doc"] if row else 0,
+            "cp_photo": row["cp_photo"] if row else 0}
 
 
 async def set_checkpoint(chat_id, column, value):
-    if column not in ("cp_video", "cp_doc"):
+    if column not in ("cp_video", "cp_doc", "cp_photo"):
         raise ValueError(column)
     await _run("execute", f"UPDATE tvs_chats SET {column}=$2 WHERE chat_id=$1", chat_id, value)
 
 
 async def reset_checkpoints(chat_id):
-    await _run("execute", "UPDATE tvs_chats SET cp_video=0, cp_doc=0 WHERE chat_id=$1", chat_id)
+    await _run("execute", "UPDATE tvs_chats SET cp_video=0, cp_doc=0, cp_photo=0 WHERE chat_id=$1", chat_id)
 
 
 async def set_indexing(chat_id, flag):
@@ -338,7 +340,7 @@ _COLUMNS = ("SELECT v.id, v.chat_id, v.msg_id, v.title, v.hashtags, v.size, v.du
             "v.topic_title, c.title AS chat_title FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id")
 
 
-async def _query(tags, terms, limit, offset, regex):
+async def _query(tags, terms, limit, offset, regex, images):
     args, where, order = [], [], "v.posted_at DESC, v.id DESC"
     if terms:
         if regex:   # slow fallback: whole-word regex, used only when the fast search finds nothing
@@ -360,7 +362,8 @@ async def _query(tags, terms, limit, offset, regex):
         where.append(
             f"v.id IN (SELECT id FROM tvs_videos WHERE hashtags @> ${n}::text[] "
             f"UNION ALL SELECT video_id FROM tvs_video_segments WHERE tags @> ${n}::text[])")
-    sql = _COLUMNS + (" WHERE " + " AND ".join(where) if where else "")
+    where.append("v.mime LIKE 'image/%'" if images else "v.mime NOT LIKE 'image/%'")
+    sql = _COLUMNS + " WHERE " + " AND ".join(where)
     args += [limit + 1, offset]
     sql += f" ORDER BY {order} LIMIT ${len(args) - 1} OFFSET ${len(args)}"
     return await _run("fetch", sql, *args)
@@ -369,14 +372,15 @@ async def _query(tags, terms, limit, offset, regex):
 async def search(q, limit, offset):
     """Whole-word search. '#tag' = exact hashtag, 'word*' = prefix. Empty query = newest videos.
     Returns (rows, has_more)."""
+    images, q = split_image_query(q)
     tags, terms = parse_query(q)
     try:
-        rows = await _query(tags, terms, limit, offset, regex=False)
+        rows = await _query(tags, terms, limit, offset, regex=False, images=images)
     except asyncpg.PostgresError as exc:
         log.warning("Full-text search failed (%s), using fallback", exc)
         rows = []
     if not rows and terms and offset == 0:
-        rows = await _query(tags, terms, limit, offset, regex=True)
+        rows = await _query(tags, terms, limit, offset, regex=True, images=images)
     return rows[:limit], len(rows) > limit
 
 
@@ -560,7 +564,7 @@ async def unanalyzed_videos(chat_id, limit):
     rows = await _run(
         "fetch",
         "SELECT v.id FROM tvs_videos v LEFT JOIN tvs_deep_jobs j ON j.video_id = v.id "
-        "WHERE v.chat_id=$1 AND j.video_id IS NULL ORDER BY v.posted_at DESC LIMIT $2", chat_id, limit)
+        "WHERE v.chat_id=$1 AND v.mime NOT LIKE 'image/%' AND j.video_id IS NULL ORDER BY v.posted_at DESC LIMIT $2", chat_id, limit)
     return [r["id"] for r in rows]
 
 

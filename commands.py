@@ -12,7 +12,7 @@ import db
 import deep
 import indexer
 import inline
-from utils import fmt_size, slug
+from utils import fmt_size, slug, media_of
 
 log = logging.getLogger("commands")
 
@@ -93,7 +93,7 @@ def register(bot, user, state, username):
                 log.info("Indexed new video %s/%s", event.chat_id, event.message.id)
                 if event.chat_id in state.get("deep_auto", ()) and deep.enabled():
                     row = await db.video_row_by_msg(event.chat_id, event.message.id)
-                    if row and await db.enqueue_deep([row["id"]]):
+                    if row and not row["mime"].startswith("image/") and await db.enqueue_deep([row["id"]]):
                         deep.wake()
         except Exception:  # noqa: BLE001
             log.exception("Live indexing failed")
@@ -330,7 +330,7 @@ def register(bot, user, state, username):
                 continue
             try:
                 msgs = await bot.get_messages(peer, ids=sample)
-                ok = sum(1 for m in msgs if m is not None and getattr(m, "document", None))
+                ok = sum(1 for m in msgs if media_of(m))
                 missing = sum(1 for m in msgs if m is None)
                 hint = " -> make the bot ADMIN here" if (not ok and "admin" not in status.replace("not admin", "")) else ""
                 lines.append(f"{'✓' if ok else '✗'} {name}: {status}, {ok}/{len(sample)} sample videos load "

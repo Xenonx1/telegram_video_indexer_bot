@@ -7,7 +7,7 @@ from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 import config
-from utils import make_fp, parse_query, seg_search_text, slug, tokenize
+from utils import make_fp, parse_query, seg_search_text, slug, split_image_query, tokenize
 
 log = logging.getLogger("db")
 client = None
@@ -56,7 +56,7 @@ async def add_chat(chat_id, title):
     await d.tvs_chats.update_one(
         {"_id": chat_id},
         {"$set": {"title": title},
-         "$setOnInsert": {"added_at": _now(), "cp_video": 0, "cp_doc": 0, "indexing": False, "deep_auto": False}},
+         "$setOnInsert": {"added_at": _now(), "cp_video": 0, "cp_doc": 0, "cp_photo": 0, "indexing": False, "deep_auto": False}},
         upsert=True)
 
 
@@ -116,17 +116,17 @@ async def dedupe():
 # ---------------- indexing progress ----------------
 async def get_checkpoints(chat_id):
     c = await d.tvs_chats.find_one({"_id": chat_id}) or {}
-    return {"cp_video": c.get("cp_video", 0), "cp_doc": c.get("cp_doc", 0)}
+    return {"cp_video": c.get("cp_video", 0), "cp_doc": c.get("cp_doc", 0), "cp_photo": c.get("cp_photo", 0)}
 
 
 async def set_checkpoint(chat_id, column, value):
-    if column not in ("cp_video", "cp_doc"):
+    if column not in ("cp_video", "cp_doc", "cp_photo"):
         raise ValueError(column)
     await d.tvs_chats.update_one({"_id": chat_id}, {"$set": {column: value}})
 
 
 async def reset_checkpoints(chat_id):
-    await d.tvs_chats.update_one({"_id": chat_id}, {"$set": {"cp_video": 0, "cp_doc": 0}})
+    await d.tvs_chats.update_one({"_id": chat_id}, {"$set": {"cp_video": 0, "cp_doc": 0, "cp_photo": 0}})
 
 
 async def set_indexing(chat_id, flag):
@@ -187,15 +187,17 @@ def _word_conds(terms):
 
 
 async def search(q, limit, offset):
+    images, q = split_image_query(q)
     tags, terms = parse_query(q)
-    where = []
+    is_image = re.compile("^image/")
+    where = [{"mime": is_image if images else {"$not": is_image}}]
     if terms:
         ids = await d.tvs_segments.distinct("video_id", {"$and": _word_conds(terms)})
         where.append({"$or": [{"$and": _word_conds(terms)}, {"_id": {"$in": ids}}]})
     if tags:
         ids = await d.tvs_segments.distinct("video_id", {"tags": {"$all": tags}})
         where.append({"$or": [{"hashtags": {"$all": tags}}, {"_id": {"$in": ids}}]})
-    cur = (d.tvs_videos.find({"$and": where} if where else {})
+    cur = (d.tvs_videos.find({"$and": where})
            .sort([("posted_at", -1), ("_id", -1)]).skip(offset).limit(limit + 1))
     rows = [_row(v) for v in await cur.to_list()]
     titles = {c["_id"]: c["title"] for c in await d.tvs_chats.find().to_list()}
@@ -360,7 +362,7 @@ async def deep_counts():
 
 async def unanalyzed_videos(chat_id, limit):
     cur = await d.tvs_videos.aggregate([
-        {"$match": {"chat_id": chat_id}}, {"$sort": {"posted_at": -1}},
+        {"$match": {"chat_id": chat_id, "mime": {"$not": re.compile("^image/")}}}, {"$sort": {"posted_at": -1}},
         {"$lookup": {"from": "tvs_jobs", "localField": "_id", "foreignField": "_id", "as": "job"}},
         {"$match": {"job": []}}, {"$limit": limit}, {"$project": {"_id": 1}}])
     return [r["_id"] for r in await cur.to_list()]

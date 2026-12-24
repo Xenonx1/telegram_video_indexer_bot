@@ -11,7 +11,7 @@ from telethon.tl import functions
 import config
 import db
 import mirror
-from utils import fmt_dur, fmt_size, fmt_ts, seg_summary, slug
+from utils import fmt_dur, fmt_size, fmt_ts, media_of, seg_summary, slug, split_image_query
 
 log = logging.getLogger("inline")
 
@@ -97,15 +97,17 @@ async def _fresh_documents(bot, rows, found, problems):
                 problems[chat_id] = type(exc).__name__.replace("Error", "")
                 _bad[chat_id] = (time.time(), problems[chat_id])
                 return
-            if any(m is not None and getattr(m, "document", None) for m in msgs):
+            if any(media_of(m) for m in msgs):
                 break
         msgs = await mirror.fill(bot, chat_id, ids, msgs)
         gone = []
-        any_ok = any(m is not None and getattr(m, "document", None) for m in msgs)
+        any_ok = any(media_of(m) for m in msgs)
         for item, msg in zip(items, msgs):
-            if msg is not None and getattr(msg, "document", None):
-                doc = tl_utils.get_input_document(msg.document)
-                streamable = _is_streamable(msg.document)
+            media = media_of(msg)
+            if media:
+                photo = isinstance(media, types.Photo)
+                doc = tl_utils.get_input_photo(media) if photo else tl_utils.get_input_document(media)
+                streamable = not photo and _is_streamable(media)
                 _doc_cache[(chat_id, item["msg_id"])] = (time.time(), doc, streamable)
                 found[item["id"]] = (doc, streamable)
             elif any_ok:
@@ -160,6 +162,11 @@ def _video_results(rows, found, force_file, segs=None):
         if hit is None:
             continue
         doc, streamable = hit
+        if isinstance(doc, types.InputPhoto):
+            results.append(types.InputBotInlineResultPhoto(
+                id=f"v{r['id']}", type="photo", photo=doc,
+                send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None)))
+            continue
         results.append(types.InputBotInlineResultDocument(
             id=f"v{r['id']}",
             type="video" if streamable and not force_file else "file",
@@ -196,7 +203,7 @@ async def _answer(bot, event, user_id):
         offset = 0
 
     rows, more = await db.search(event.text, PAGE, offset)
-    segs = await db.matching_segments([r["id"] for r in rows], event.text)
+    segs = await db.matching_segments([r["id"] for r in rows], split_image_query(event.text)[1])
     found, problems = {}, {}
     try:
         await asyncio.wait_for(_fresh_documents(bot, rows, found, problems), FETCH_TIMEOUT)
@@ -237,4 +244,7 @@ async def _answer(bot, event, user_id):
         # Telegram refused something in the list (for example a video type it does not accept).
         # Retry with plain file results in list layout, which it always accepts.
         log.warning("Telegram rejected the results for %r (%s); retrying as plain files", event.text, exc)
-        await send(_video_results(rows, found, force_file=True, segs=segs), False)
+        plain = _video_results(rows, found, force_file=True, segs=segs)
+        photos = [x for x in plain if isinstance(x, types.InputBotInlineResultPhoto)]
+        # photos and files may be refused in one list: then show the photos
+        await send(photos or plain, bool(photos))

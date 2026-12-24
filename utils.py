@@ -47,6 +47,22 @@ def make_title(caption, file_name):
     return ""
 
 
+IMAGE_PREFIX = "img:"
+
+
+def split_image_query(q):
+    """'img: beach' -> (True, 'beach'). Image and video searches never mix."""
+    q = (q or "").strip()
+    if q.lower().startswith(IMAGE_PREFIX):
+        return True, q[len(IMAGE_PREFIX):].strip()
+    return False, q
+
+
+def media_of(msg):
+    """The file in a message: a document, or a photo."""
+    return getattr(msg, "document", None) or getattr(msg, "photo", None)
+
+
 def make_meta(caption, file_name):
     """Returns (title, hashtags). Videos without any title get 'Untitled' and the #notitle tag."""
     title = make_title(caption, file_name)

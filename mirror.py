@@ -6,6 +6,7 @@ import logging
 import config
 import db
 import indexer
+from utils import media_of
 
 log = logging.getLogger("mirror")
 _lock = asyncio.Lock()      # one forward at a time, so a video is never copied twice
@@ -35,7 +36,7 @@ async def _copy_ids(chat_id, msg_ids):
 async def fill(bot, chat_id, msg_ids, msgs):
     """Replace the messages the bot could not open with their copies."""
     msgs = list(msgs) or [None] * len(msg_ids)
-    missing = [i for i, m in zip(msg_ids, msgs) if not getattr(m, "document", None)]
+    missing = [i for i, m in zip(msg_ids, msgs) if not media_of(m)]
     if not (missing and indexer._user and config.MIRROR_CHANNEL_ID):
         return msgs
     try:

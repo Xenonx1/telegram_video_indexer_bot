@@ -7,6 +7,9 @@ from telethon.tl.types import (
     DocumentAttributeFilename,
     DocumentAttributeVideo,
     InputMessagesFilterDocument,
+    InputMessagesFilterPhotos,
+    DocumentAttributeSticker,
+    MessageMediaPhoto,
     InputMessagesFilterVideo,
     MessageActionTopicCreate,
     MessageActionTopicEdit,
@@ -205,12 +208,54 @@ def video_info(msg, chat_id, chat_title="", topic_id=None, topic_title=""):
     }
 
 
+IMAGE_MIMES = ("image/jpeg", "image/png", "image/webp")
+
+
+def _has_image_or_file(msg):
+    # MessageMediaPhoto only: pictures from link previews are not indexed
+    return bool(getattr(msg, "document", None)) or isinstance(getattr(msg, "media", None), MessageMediaPhoto)
+
+
+def image_info(msg, chat_id, chat_title="", topic_id=None, topic_title=""):
+    """Same kind of dict as video_info, for a photo or an image sent as a file."""
+    file_name = None
+    if isinstance(getattr(msg, "media", None), MessageMediaPhoto) and msg.photo:
+        media, mime = msg.photo, "image/jpeg"
+        size = max((getattr(s, "size", 0) or max(getattr(s, "sizes", [0])) for s in media.sizes), default=0)
+    else:
+        media = getattr(msg, "document", None)
+        mime = (getattr(media, "mime_type", "") or "").lower()
+        if mime not in IMAGE_MIMES:
+            return None
+        for attr in media.attributes:
+            if isinstance(attr, (DocumentAttributeSticker, DocumentAttributeAnimated)):
+                return None
+            if isinstance(attr, DocumentAttributeFilename):
+                file_name = attr.file_name
+        size = int(media.size)
+    title, tags = make_meta(msg.message or "", file_name)
+    for name in (chat_title, topic_title):
+        tag = slug(name)
+        if tag and tag not in tags:
+            tags.append(tag)
+    return {"chat_id": chat_id, "msg_id": msg.id, "title": title, "hashtags": tags,
+            "search_text": make_search_text(title, file_name, tags, extra=[chat_title, topic_title]),
+            "mime": mime, "size": size, "duration": 0, "posted_at": msg.date,
+            "fp": f"img{media.id}",     # many photos share a title and size, so only the same file is a duplicate
+            "topic_id": topic_id, "topic_title": topic_title}
+
+
+def media_info(msg, chat_id, chat_title="", topic_id=None, topic_title=""):
+    return (video_info(msg, chat_id, chat_title, topic_id, topic_title)
+            or image_info(msg, chat_id, chat_title, topic_id, topic_title))
+
+
 async def index_message(msg, chat_id, client):
     """Live indexing of one message. Returns True if a new video was saved."""
-    if not getattr(msg, "document", None):
+    if not _has_image_or_file(msg):
         return False
     chat_title, topic_id, topic_title = await context_for(client, msg, chat_id)
-    info = video_info(msg, chat_id, chat_title, topic_id, topic_title)
+    info = media_info(msg, chat_id, chat_title, topic_id, topic_title)
     return bool(info) and await db.add_videos([info]) == 1
 
 
@@ -232,9 +277,9 @@ async def _scan(user, chat_id, column, flt, start_id, update, on_flush):
         scanned += 1
         since += 1
         last_id = msg.id
-        if getattr(msg, "document", None):
+        if _has_image_or_file(msg):
             chat_title, topic_id, topic_title = await context_for(user, msg, chat_id)
-            info = video_info(msg, chat_id, chat_title, topic_id, topic_title)
+            info = media_info(msg, chat_id, chat_title, topic_id, topic_title)
             if info:
                 batch.append(info)
         if len(batch) >= BATCH or since >= CHECKPOINT_EVERY:
@@ -254,7 +299,8 @@ async def backfill(user, chat_id, progress=None, update=False):
     await refresh_topics(user, chat_id, force=True)     # topic titles are needed for the search words
     cps = await db.get_checkpoints(chat_id)
     total_scanned = total_added = 0
-    for column, flt in (("cp_video", InputMessagesFilterVideo), ("cp_doc", InputMessagesFilterDocument)):
+    for column, flt in (("cp_video", InputMessagesFilterVideo), ("cp_doc", InputMessagesFilterDocument),
+                        ("cp_photo", InputMessagesFilterPhotos)):
         base_s, base_a = total_scanned, total_added
 
         async def on_flush(scanned, added, base_s=base_s, base_a=base_a):

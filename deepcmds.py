@@ -9,7 +9,7 @@ import db
 import deep
 import indexer
 import inline
-from utils import fmt_ts, msg_link, seg_summary
+from utils import split_image_query, fmt_ts, msg_link, seg_summary
 
 log = logging.getLogger("deepcmds")
 
@@ -85,7 +85,7 @@ def register(bot, user, state, username):
             await event.respond("Reply to a video with /deep, or send /deep followed by words or a #tag "
                                 f"(queues up to {config.DEEP_BATCH} matching videos).")
             return
-        rows, _ = await db.search(arg, config.DEEP_BATCH, 0)
+        rows, _ = await db.search(split_image_query(arg)[1], config.DEEP_BATCH, 0)
         if not rows:
             await event.respond("No videos match that.")
             return
@@ -150,7 +150,7 @@ def register(bot, user, state, username):
         if not inline.allowed(event.sender_id):
             return
         query = event.pattern_match.group(2).strip()
-        rows, _ = await db.search(query, 10, 0)
+        rows, _ = await db.search(split_image_query(query)[1], 10, 0)
         if not rows:
             await event.respond("Nothing found.")
             return

@@ -109,3 +109,16 @@ async def run(progress):
     finally:
         await con.close()
     return f"Migration done: {len(ids)} videos, {segments} scenes, {jobs} scene jobs."
+
+
+async def _main():
+    async def show(text):
+        print(text, flush=True)
+
+    await mg.init()
+    await show(await run(show))
+
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(_main())
