@@ -47,6 +47,14 @@ _log = _get("LOG_CHANNEL_ID")
 LOG_CHANNEL_ID = int(_log) if _log.lstrip("-").isdigit() else None
 _mirror = _get("MIRROR_CHANNEL_ID")           # private channel for videos the bot cannot open
 MIRROR_CHANNEL_ID = int(_mirror) if _mirror.lstrip("-").isdigit() else None
+def _number(name, default):
+    value = _get(name)
+    return int(value) if value.isdigit() else default
+
+
+MIRROR_DAILY_LIMIT = _number("MIRROR_DAILY_LIMIT", 100)     # videos forwarded to the mirror per day
+MIRROR_PER_SEARCH = _number("MIRROR_PER_SEARCH", 5)
+STORAGE_LIMIT_MB = _number("STORAGE_LIMIT_MB", 512)
 PUBLIC_INLINE = _get("PUBLIC_INLINE").lower() in ("1", "true", "yes")  # let anyone search
 PORT = int(_get("PORT", "10000") or "10000")
 

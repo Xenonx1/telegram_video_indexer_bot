@@ -2,6 +2,7 @@
 The user account forwards them once to MIRROR_CHANNEL_ID, and the bot reads the copy there."""
 import asyncio
 import logging
+import time
 
 import config
 import db
@@ -23,9 +24,28 @@ async def _copy_ids(chat_id, msg_ids):
             _ready = True
         have = await db.mirror_map(chat_id, msg_ids)
         todo = [i for i in msg_ids if i not in have]
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        used = await db.kv_get("mirror_count") or {}
+        if used.get("day") != day:
+            used = {"day": day, "n": 0, "stopped": False}
+        room = 0 if used["stopped"] else max(config.MIRROR_DAILY_LIMIT - used["n"], 0)
+        todo = todo[:min(room, config.MIRROR_PER_SEARCH)]
         if todo:
-            sent = await user.forward_messages(config.MIRROR_CHANNEL_ID, todo, from_peer=chat_id,
-                                               drop_author=True, silent=True)
+            used["n"] += len(todo)          # counted before sending, so failures count too
+            await db.kv_set("mirror_count", used)
+            normal = user.flood_sleep_threshold
+            user.flood_sleep_threshold = 0      # a flood warning must reach us, not be slept through
+            try:
+                sent = await user.forward_messages(config.MIRROR_CHANNEL_ID, todo, from_peer=chat_id,
+                                                   drop_author=True, silent=True)
+            except Exception as exc:
+                if "Flood" in type(exc).__name__:
+                    used["stopped"] = True
+                    await db.kv_set("mirror_count", used)
+                    log.warning("Flood warning: no more forwarding today")
+                raise
+            finally:
+                user.flood_sleep_threshold = normal
             for msg_id, copy in zip(todo, sent):
                 if copy is not None:
                     have[msg_id] = copy.id

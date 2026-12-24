@@ -90,6 +90,8 @@ CREATE INDEX IF NOT EXISTS tvs_deep_status_idx ON tvs_deep_jobs (status, queued_
 CREATE TABLE IF NOT EXISTS tvs_mirror (
     chat_id BIGINT NOT NULL, msg_id BIGINT NOT NULL, copy_id BIGINT NOT NULL, PRIMARY KEY (chat_id, msg_id));
 
+CREATE TABLE IF NOT EXISTS tvs_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS tvs_users (
     user_id BIGINT PRIMARY KEY,
     grid    BOOLEAN NOT NULL DEFAULT FALSE
@@ -340,7 +342,7 @@ _COLUMNS = ("SELECT v.id, v.chat_id, v.msg_id, v.title, v.hashtags, v.size, v.du
             "v.topic_title, c.title AS chat_title FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id")
 
 
-async def _query(tags, terms, limit, offset, regex, images):
+async def _query(tags, terms, limit, offset, regex, images, f):
     args, where, order = [], [], "v.posted_at DESC, v.id DESC"
     if terms:
         if regex:   # slow fallback: whole-word regex, used only when the fast search finds nothing
@@ -363,25 +365,43 @@ async def _query(tags, terms, limit, offset, regex, images):
             f"v.id IN (SELECT id FROM tvs_videos WHERE hashtags @> ${n}::text[] "
             f"UNION ALL SELECT video_id FROM tvs_video_segments WHERE tags @> ${n}::text[])")
     where.append("v.mime LIKE 'image/%'" if images else "v.mime NOT LIKE 'image/%'")
+    def add(cond, value):
+        args.append(value)
+        where.append(cond.format(f"${len(args)}"))
+
+    for key, cond in (("min_dur", "v.duration >= {}"), ("max_dur", "v.duration <= {}"),
+                      ("min_size", "v.size >= {}"), ("max_size", "v.size <= {}"),
+                      ("after", "v.posted_at >= {}"), ("before", "v.posted_at < {}"),
+                      ("chat_id", "v.chat_id = {}"), ("exclude_id", "v.id <> {}")):
+        if f.get(key) is not None:
+            add(cond, f[key])
+    if f.get("ids") is not None:
+        add("v.id = ANY({}::bigint[])", f["ids"])
+    for word in f.get("topic") or []:
+        add("v.topic_title ILIKE {}", f"%{word}%")
+    if f.get("any_words"):
+        add("v.tsv @@ to_tsquery('simple', {})", " | ".join(f["any_words"]))
+    if f.get("random"):
+        order = "random()"
     sql = _COLUMNS + " WHERE " + " AND ".join(where)
     args += [limit + 1, offset]
     sql += f" ORDER BY {order} LIMIT ${len(args) - 1} OFFSET ${len(args)}"
     return await _run("fetch", sql, *args)
 
 
-async def search(q, limit, offset):
+async def search(q, limit, offset, f=None):
     """Whole-word search. '#tag' = exact hashtag, 'word*' = prefix. Empty query = newest videos.
     Returns (rows, has_more)."""
     images, q = split_image_query(q)
     tags, terms = parse_query(q)
     try:
-        rows = await _query(tags, terms, limit, offset, regex=False, images=images)
+        rows = await _query(tags, terms, limit, offset, regex=False, images=images, f=f or {})
     except asyncpg.PostgresError as exc:
         log.warning("Full-text search failed (%s), using fallback", exc)
         rows = []
     if not rows and terms and offset == 0:
-        rows = await _query(tags, terms, limit, offset, regex=True, images=images)
-    return rows[:limit], len(rows) > limit
+        rows = await _query(tags, terms, limit, offset, regex=True, images=images, f=f or {})
+    return rows[:limit], len(rows) > limit and not (f or {}).get("random")
 
 
 async def stats():
@@ -594,3 +614,48 @@ async def mirror_save(chat_id, msg_id, copy_id):
 
 async def mirror_delete(chat_id, msg_id):
     await _run("execute", "DELETE FROM tvs_mirror WHERE chat_id=$1 AND msg_id=$2", chat_id, msg_id)
+
+
+# ---------------- extras: settings store, filters, backup ----------------
+async def kv_get(key, default=None):
+    value = await _run("fetchval", "SELECT value FROM tvs_kv WHERE key=$1", key)
+    return default if value is None else json.loads(value)
+
+
+async def kv_set(key, value):
+    await _run("execute", "INSERT INTO tvs_kv (key, value) VALUES ($1,$2) "
+                          "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", key, json.dumps(value))
+
+
+async def db_bytes():
+    return int(await _run("fetchval", "SELECT pg_database_size(current_database())"))
+
+
+async def failed_jobs(limit=10):
+    return await _run("fetch", "SELECT video_id, error FROM tvs_deep_jobs WHERE status='failed' "
+                               "ORDER BY finished_at DESC NULLS LAST LIMIT $1", limit)
+
+
+async def retry_failed():
+    return await _run("fetchval", "WITH u AS (UPDATE tvs_deep_jobs SET status='pending', attempts=0, error=NULL "
+                                  "WHERE status='failed' RETURNING 1) SELECT count(*) FROM u")
+
+
+async def add_tags(video_id, tags):
+    await _run("execute", "UPDATE tvs_videos SET hashtags = ARRAY(SELECT DISTINCT x FROM unnest(hashtags || $2::text[]) x), "
+                          "search_text = search_text || ' ' || $3::text WHERE id=$1",
+               video_id, list(tags), " ".join(tokenize(" ".join(tags))))
+
+
+async def export_videos(after, limit=1000):
+    rows = await _run("fetch", "SELECT id, chat_id, msg_id, title, hashtags, search_text, mime, size, duration, "
+                               "posted_at, fp, topic_id, topic_title FROM tvs_videos WHERE id > $1 "
+                               "ORDER BY id LIMIT $2", after, limit)
+    return [dict(r) for r in rows]
+
+
+async def export_segments(video_ids):
+    rows = await _run("fetch", "SELECT video_id, seg_no, start_sec, end_sec, transcript_text, visual_action, tags, "
+                               "source FROM tvs_video_segments WHERE video_id = ANY($1::bigint[]) "
+                               "ORDER BY video_id, seg_no", list(video_ids))
+    return [dict(r) for r in rows]

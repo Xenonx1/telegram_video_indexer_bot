@@ -11,6 +11,7 @@ import commands
 import db
 import deep
 import deepcmds
+import features
 import indexer
 import inline
 import web
@@ -51,6 +52,9 @@ async def main():
         inline.register(bot)
         resume_jobs = commands.register(bot, user, state, me.username)
         deepcmds.register(bot, user, state, me.username)
+        features.register(bot, state)
+        await features.reapply_tags()
+        state["upkeep_task"] = asyncio.create_task(features.upkeep(bot))
         state["deep_task"] = asyncio.create_task(deep.worker(bot, user))   # scene queue, runs in the background
 
         log.info("Ready as @%s, searching %s chats, old-video indexing %s",

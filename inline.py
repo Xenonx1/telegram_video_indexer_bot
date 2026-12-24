@@ -4,12 +4,13 @@ import logging
 import time
 from collections import defaultdict
 
-from telethon import errors, events, types
+from telethon import Button, errors, events, types
 from telethon import utils as tl_utils
 from telethon.tl import functions
 
 import config
 import db
+import features
 import mirror
 from utils import fmt_dur, fmt_size, fmt_ts, media_of, seg_summary, slug, split_image_query
 
@@ -154,7 +155,7 @@ def _notice(title, text):
         send_message=types.InputBotInlineMessageText(message=f"{title}\n{text}", no_webpage=True))
 
 
-def _video_results(rows, found, force_file, segs=None):
+def _video_results(rows, found, force_file, segs=None, buttons=None):
     segs = segs or {}
     results = []
     for r in rows:
@@ -165,13 +166,15 @@ def _video_results(rows, found, force_file, segs=None):
         if isinstance(doc, types.InputPhoto):
             results.append(types.InputBotInlineResultPhoto(
                 id=f"v{r['id']}", type="photo", photo=doc,
-                send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None)))
+                send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None,
+                    reply_markup=buttons(r["id"]) if buttons else None)))
             continue
         results.append(types.InputBotInlineResultDocument(
             id=f"v{r['id']}",
             type="video" if streamable and not force_file else "file",
             document=doc,
-            send_message=types.InputBotInlineMessageMediaAuto(message=_caption(r, segs.get(r["id"], [])), entities=None),
+            send_message=types.InputBotInlineMessageMediaAuto(message=_caption(r, segs.get(r["id"], [])), entities=None,
+                reply_markup=buttons(r["id"]) if buttons else None),
             title=r["title"],
             description=_description(r, segs.get(r["id"], [])),
         ))
@@ -183,6 +186,8 @@ def register(bot):
     async def on_inline(event):
         try:
             await _answer(bot, event, event.sender_id)
+            if allowed(event.sender_id) and not event.offset:
+                features.remember_later(event.sender_id, event.text)
         except Exception:  # noqa: BLE001
             log.exception("Inline query %r failed", event.text)
             try:
@@ -202,8 +207,8 @@ async def _answer(bot, event, user_id):
     except ValueError:
         offset = 0
 
-    rows, more = await db.search(event.text, PAGE, offset)
-    segs = await db.matching_segments([r["id"] for r in rows], split_image_query(event.text)[1])
+    rows, more = await features.search(user_id, event.text, PAGE, offset)
+    segs = await db.matching_segments([r["id"] for r in rows], features.words_only(event.text))
     found, problems = {}, {}
     try:
         await asyncio.wait_for(_fresh_documents(bot, rows, found, problems), FETCH_TIMEOUT)
@@ -212,7 +217,10 @@ async def _answer(bot, event, user_id):
     grid = await get_grid(user_id)
 
     notice_only = False
-    results = _video_results(rows, found, force_file=False, segs=segs)
+    def similar_button(video_id):
+        return bot.build_reply_markup([[Button.switch_inline("Similar", f"similar:{video_id}", same_peer=True)]])
+
+    results = _video_results(rows, found, force_file=False, segs=segs, buttons=similar_button)
     if rows and not results and user_id in config.ADMIN_IDS:
         reasons = {}
         for r in rows:

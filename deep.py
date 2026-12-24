@@ -42,7 +42,8 @@ class Skip(Exception):
 
 
 _wake = asyncio.Event()
-_state = {"paused": False, "current": None}
+_state = {"paused": False, "current": None, "failures": 0}
+MAX_FAILURES = 5     # this many failed videos in a row pauses the queue
 
 
 def enabled():
@@ -55,6 +56,7 @@ def wake():
 
 def pause(flag):
     _state["paused"] = flag
+    _state["failures"] = 0
     _wake.set()
 
 
@@ -494,6 +496,11 @@ async def _heartbeat(video_id):
             pass
 
 
+def safe_error(exc):
+    """The reason, short and without keys that may be part of a URL."""
+    return re.sub(r"(key|token)=[^&\s'\"]+", r"\1=***", str(exc))[:200]
+
+
 async def _notify(bot, user_id, text):
     if user_id:
         try:
@@ -510,6 +517,7 @@ async def _run_job(http, bot, user, job):
     try:
         row, state, mode, count, note = await process(http, bot, user, video_id)
         await db.finish_deep_job(video_id, state, note, mode, count)
+        _state["failures"] = 0
         label = {
             "full": "speech and scenes",
             "speech": "speech only (scenes were refused)",
@@ -536,9 +544,9 @@ async def _run_job(http, bot, user, job):
     except Exception as exc:  # noqa: BLE001
         log.exception("Scene indexing crashed for video %s", video_id)
         failed = attempts >= MAX_JOB_TRIES
-        await db.finish_deep_job(video_id, "failed" if failed else "pending", f"{type(exc).__name__}: {exc}")
+        await db.finish_deep_job(video_id, "failed" if failed else "pending", f"{type(exc).__name__}: {safe_error(exc)}")
         if failed:
-            message = f"Scene indexing failed for video {video_id}: {type(exc).__name__}"
+            message = f"Scene indexing failed for video {video_id}: {type(exc).__name__}: {safe_error(exc)}"
         else:
             await asyncio.sleep(20)
     finally:
@@ -546,6 +554,13 @@ async def _run_job(http, bot, user, job):
         _state["current"] = None
     if message:
         await _notify(bot, job["requested_by"], message)
+    if message and message.startswith("Scene indexing failed"):
+        _state["failures"] += 1
+        if _state["failures"] >= MAX_FAILURES:
+            _state["paused"], _state["failures"] = True, 0
+            for admin in config.ADMIN_IDS:
+                await _notify(bot, admin, f"Scene indexing paused after {MAX_FAILURES} failures in a row. "
+                                          "See /failed, then /retry and /deepresume.")
 
 
 async def worker(bot, user):

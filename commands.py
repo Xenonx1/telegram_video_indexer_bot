@@ -1,6 +1,7 @@
 """Bot commands in private chat, live indexing of new videos, and resumable index jobs."""
 import asyncio
 import logging
+import re
 import time
 
 from telethon import events
@@ -10,6 +11,7 @@ from telethon.tl.types import Chat, MessageService, UpdateNewChannelMessage
 import config
 import db
 import deep
+import features
 import indexer
 import inline
 from utils import fmt_size, slug, media_of
@@ -59,7 +61,7 @@ def register(bot, user, state, username):
         return event.sender_id in config.ADMIN_IDS
 
     def help_text(event):
-        return (HELP_ADMIN if is_admin(event) else HELP_USER).format(username=username)
+        return (HELP_ADMIN if is_admin(event) else HELP_USER).format(username=username) + features.HELP
 
     async def tell_admins(text):
         for admin in config.ADMIN_IDS:
@@ -149,7 +151,11 @@ def register(bot, user, state, username):
     async def add_cmd(event):
         if not is_admin(event):
             return
-        arg = event.pattern_match.group(2).strip()
+        targets = [t for t in re.split(r"[\s,]+", event.pattern_match.group(2).strip()) if t]
+        for arg in targets[:20]:
+            await add_one(event, arg)
+
+    async def add_one(event, arg):
         target = int(arg) if arg.lstrip("-").isdigit() else arg
         try:
             entity = await bot.get_entity(target)
@@ -294,7 +300,11 @@ def register(bot, user, state, username):
         if not is_admin(event):
             return
         s = await db.stats()
-        await event.respond(f"{s['videos']} videos in {s['chats']} chats, {fmt_size(s['bytes'])} total.")
+        line, _ = await features.storage_line()
+        used = await db.kv_get("mirror_count") or {}
+        today = used.get("n", 0) if used.get("day") == time.strftime("%Y-%m-%d", time.gmtime()) else 0
+        await event.respond(f"{s['videos']} videos in {s['chats']} chats, {fmt_size(s['bytes'])} total.\n{line}\n"
+                            f"Forwarded to mirror today: {today}/{config.MIRROR_DAILY_LIMIT}")
 
     @bot.on(events.NewMessage(pattern=r"^/check(@\w+)?(\s+-?\d+)?$", func=lambda e: e.is_private))
     async def check_cmd(event):
@@ -385,6 +395,7 @@ def register(bot, user, state, username):
                     _, added = await indexer.backfill(user, chat_id, progress, update=update)
                     total += added
                     await db.set_indexing(chat_id, False)
+                await features.reapply_tags()
                 await send(f"Done. {total} new videos added.")
             except asyncio.CancelledError:
                 await send(f"Stopped. {total} new videos added in this run. /index continues from here.")

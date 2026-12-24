@@ -186,7 +186,26 @@ def _word_conds(terms):
     return [{"words": {"$regex": "^" + re.escape(t)} if prefix else t} for t, prefix in terms]
 
 
-async def search(q, limit, offset):
+def _filter_conds(f):
+    out = []
+    for key, field, op in (("min_dur", "duration", "$gte"), ("max_dur", "duration", "$lte"),
+                           ("min_size", "size", "$gte"), ("max_size", "size", "$lte"),
+                           ("after", "posted_at", "$gte"), ("before", "posted_at", "$lt"),
+                           ("exclude_id", "_id", "$ne")):
+        if f.get(key) is not None:
+            out.append({field: {op: f[key]}})
+    if f.get("chat_id") is not None:
+        out.append({"chat_id": f["chat_id"]})
+    if f.get("ids") is not None:
+        out.append({"_id": {"$in": f["ids"]}})
+    for word in f.get("topic") or []:
+        out.append({"topic_title": {"$regex": re.escape(word), "$options": "i"}})
+    if f.get("any_words"):
+        out.append({"words": {"$in": f["any_words"]}})
+    return out
+
+
+async def search(q, limit, offset, f=None):
     images, q = split_image_query(q)
     tags, terms = parse_query(q)
     is_image = re.compile("^image/")
@@ -197,8 +216,13 @@ async def search(q, limit, offset):
     if tags:
         ids = await d.tvs_segments.distinct("video_id", {"tags": {"$all": tags}})
         where.append({"$or": [{"hashtags": {"$all": tags}}, {"_id": {"$in": ids}}]})
-    cur = (d.tvs_videos.find({"$and": where})
-           .sort([("posted_at", -1), ("_id", -1)]).skip(offset).limit(limit + 1))
+    f = f or {}
+    where += _filter_conds(f)
+    if f.get("random"):
+        cur = await d.tvs_videos.aggregate([{"$match": {"$and": where}}, {"$sample": {"size": limit}}])
+    else:
+        cur = (d.tvs_videos.find({"$and": where})
+               .sort([("posted_at", -1), ("_id", -1)]).skip(offset).limit(limit + 1))
     rows = [_row(v) for v in await cur.to_list()]
     titles = {c["_id"]: c["title"] for c in await d.tvs_chats.find().to_list()}
     for r in rows:
@@ -374,3 +398,47 @@ async def set_deep_auto(chat_id, flag):
 
 async def deep_auto_chats():
     return set(await d.tvs_chats.distinct("_id", {"deep_auto": True}))
+
+
+# ---------------- extras: settings store, filters, backup ----------------
+async def kv_get(key, default=None):
+    doc = await d.tvs_kv.find_one({"_id": key})
+    return default if doc is None else doc["value"]
+
+
+async def kv_set(key, value):
+    await d.tvs_kv.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
+
+
+async def db_bytes():
+    s = await d.command("dbStats")
+    return int(s.get("dataSize", 0) + s.get("indexSize", 0))
+
+
+async def failed_jobs(limit=10):
+    return await d.tvs_jobs.find({"status": "failed"}).sort("finished_at", -1).limit(limit).to_list()
+
+
+async def retry_failed():
+    res = await d.tvs_jobs.update_many({"status": "failed"},
+                                       {"$set": {"status": "pending", "attempts": 0, "error": None}})
+    return res.modified_count
+
+
+async def add_tags(video_id, tags):
+    await d.tvs_videos.update_one({"_id": video_id}, {"$addToSet": {
+        "hashtags": {"$each": list(tags)}, "words": {"$each": tokenize(" ".join(tags))}}})
+
+
+async def export_videos(after, limit=1000):
+    out = []
+    for v in await d.tvs_videos.find({"_id": {"$gt": after}}).sort("_id", 1).limit(limit).to_list():
+        row = _row(v)
+        row["search_text"] = " ".join(row.pop("words", []))
+        out.append(row)
+    return out
+
+
+async def export_segments(video_ids):
+    cur = d.tvs_segments.find({"video_id": {"$in": list(video_ids)}}, {"_id": 0, "words": 0})
+    return await cur.sort([("video_id", 1), ("seg_no", 1)]).to_list()
