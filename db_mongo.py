@@ -33,6 +33,7 @@ async def init():
     await client.admin.command("ping")
     await d.tvs_videos.create_index([("chat_id", 1), ("msg_id", 1)], unique=True)
     await d.tvs_videos.create_index("fp", unique=True)
+    await d.tvs_videos.create_index([("chat_id", 1), ("topic_id", 1)])
     await d.tvs_videos.create_index([("posted_at", -1), ("_id", -1)])
     await d.tvs_videos.create_index([("words", 1), ("posted_at", -1)])
     await d.tvs_videos.create_index("hashtags")
@@ -40,8 +41,6 @@ async def init():
     await d.tvs_segments.create_index("words")
     await d.tvs_segments.create_index("tags")
     await d.tvs_jobs.create_index([("status", 1), ("queued_at", 1)])
-    for c in await d.tvs_chats.find().to_list():
-        await apply_chat_title(c["_id"], c["title"])
     log.info("Database ready (MongoDB)")
 
 

@@ -65,6 +65,7 @@ async def main():
             except Exception as exc:  # noqa: BLE001
                 log.warning("Could not post to LOG_CHANNEL_ID: %s", exc)
 
+        state["repair_task"] = asyncio.create_task(indexer.repair_titles())
         await resume_jobs()
         await bot.run_until_disconnected()
     finally:

@@ -1,4 +1,5 @@
 """Turns Telegram messages into database rows, and scans whole chats (resumable)."""
+import asyncio
 import logging
 import time
 
@@ -38,8 +39,20 @@ async def load_state():
         _chat_titles[r["chat_id"]] = r["title"]
     for r in await db.all_topics():
         _topics[(r["chat_id"], r["topic_id"])] = r["title"]
-        # repair videos that were saved before their topic's name was known
-        await db.apply_topic_title(r["chat_id"], r["topic_id"], r["title"])
+
+
+async def repair_titles():
+    """Put group and topic tags on videos saved before the names were known.
+    Slow on a big library, so it runs in the background and never delays startup."""
+    try:
+        for c in await db.list_chats():
+            await db.apply_chat_title(c["chat_id"], c["title"])
+        for (chat_id, topic_id), title in list(_topics.items()):
+            await db.apply_topic_title(chat_id, topic_id, title)
+            await asyncio.sleep(0.1)
+        log.info("Title repair finished")
+    except Exception:  # noqa: BLE001
+        log.exception("Title repair failed")
 
 
 def set_user(user):
