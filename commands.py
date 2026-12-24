@@ -18,38 +18,65 @@ from utils import fmt_size, slug, media_of
 
 log = logging.getLogger("commands")
 
-HELP_ADMIN = (
-    "Inline video search\n\n"
-    "Type @{username} followed by words in any chat. Only videos containing all the words (as whole words) are shown.\n"
-    "  #tag      exact hashtag, e.g. #hindi or #notitle (videos without a title)\n"
-    "  word*     words starting with 'word'\n"
-    "  Group names and topic names also work, as words or as tags: #group_name, #topic_name\n\n"
-    "Admin commands:\n"
-    "/add <id or @username> - search inside this chat (the bot must be a member/admin there)\n"
-    "/chats - chats being searched, with their automatic #group tags\n"
-    "/retag - fix missing group names and rebuild the #group tags of all chats\n"
-    "/title <id> <name> - set the name (and #tag) of a group yourself\n"
-    "/remove <id> - stop searching a chat and delete its videos from the index\n"
-    "/index [id] - load OLD videos; continues where it stopped (needs SESSION_STRING)\n"
-    "/reindex [id] - rescan from the start and refresh titles/hashtags\n"
-    "/stop - stop running index jobs\n"
-    "/check - test whether the bot can read each chat\n"
-    "/dedupe - delete duplicate videos (same title and size, even across chats)\n"
-    "/dialogs - list chats of the SESSION_STRING account\n"
-    "/topics [id] - topics found in your supergroups, with their #tags\n"
-    "/stats - totals\n"
-    "Scenes (speech + what happens, with timestamps; needs GEMINI_API_KEY):\n"
-    "/deep - reply to a video with this to index its scenes (also: /deep words)\n"
-    "/deepchat <id> [n] - scene-index the n newest videos of a chat\n"
-    "/deepauto on|off [id] - scene-index new videos automatically\n"
-    "/deepstatus, /deeppause, /deepresume\n"
-    "/scene <words> - get the video at the matching moment\n"
-    "/mode grid|list - how results look"
-)
-HELP_USER = ("Type @{username} followed by words in any chat to search videos.\n"
-             "/scene <words> - get the video at the matching moment\n"
-             "#tag = exact hashtag, word* = words starting with 'word'.\n"
-             "/mode grid|list - how results look")
+SEARCH_HELP = """Type @{username} and your words in any chat.
+
+SEARCH
+words - videos containing all of them
+img: words - images only
+#tag - exact hashtag
+word* - words starting with "word"
+topic:name - inside one topic
+>10m  <1h - by length
+>100mb  <1gb - by size
+after:2026-01  before:2026-06 - by date
+random: words - shuffled picks
+fav: - your favorites
+Similar button - more like that result
+
+YOUR COMMANDS
+/fav, /unfav - reply to a video or image
+/favs - open favorites
+/history - recent searches (/history clear)
+/mode grid|list - how results look
+/help - this message
+"""
+
+HELP_USER = SEARCH_HELP + "/scene words - get the video at the matching moment"
+
+HELP_ADMIN = SEARCH_HELP + """
+CHATS
+/add id id ... - add one or more chats
+/remove id - remove a chat and its files
+/chats - added chats
+/dialogs - your account's chats and IDs
+/title id name - rename a group tag
+/retag - rebuild group tags
+/topics [id] - topics and their tags
+/check [id] - can the bot read each chat?
+
+INDEXING
+/index [id] - load old files
+/reindex [id] - rescan from the start
+/stop - stop indexing
+/dedupe - delete duplicates
+/tag words - reply to add your own tags
+
+SCENES
+/scene words - video at the matching moment
+/deep - reply, or add words
+/deepchat id [n] - newest n videos
+/deepauto on|off [id] - new videos
+/deepstatus, /deeppause, /deepresume
+/failed - why jobs failed
+/retry - queue failed jobs again
+
+DATA
+/stats - totals, storage, forwards today
+/summary - report now (also sent weekly)
+/backup - export the index
+/restore - reply to a backup file
+/migrate - copy Neon to MongoDB"""
+
 NEEDS_SESSION = "This needs SESSION_STRING (a user account that is a member of the chat). Add it in Render > Environment."
 
 
@@ -61,7 +88,7 @@ def register(bot, user, state, username):
         return event.sender_id in config.ADMIN_IDS
 
     def help_text(event):
-        return (HELP_ADMIN if is_admin(event) else HELP_USER).format(username=username) + features.HELP
+        return (HELP_ADMIN if is_admin(event) else HELP_USER).format(username=username)
 
     async def tell_admins(text):
         for admin in config.ADMIN_IDS:

@@ -237,14 +237,6 @@ async def read_backup(path, state):
 
 
 # ---------------- commands ----------------
-HELP = """
-
-Search: img: | random: | fav: | >10m <1h | >100mb | after:2026-01 | before:2026-06 | topic:name
-Reply: /fav /unfav /tag word word
-/favs /history
-Admin: /failed /retry /summary /backup /restore (reply to a backup)"""
-
-
 async def _replied_row(event):
     reply = await event.get_reply_message() if event.is_reply else None
     if not reply:
