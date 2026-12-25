@@ -123,7 +123,8 @@ async def _fresh_documents(bot, rows, found, problems):
             log.warning("Chat %s: the chat opened but none of %s video messages were found "
                         "(bot not admin / privacy mode, or messages deleted)", chat_id, len(items))
             problems[chat_id] = "messages not found"
-            _bad[chat_id] = (time.time(), problems[chat_id])
+            if not config.MIRROR_CHANNEL_ID:    # with a mirror, copies may appear at any moment
+                _bad[chat_id] = (time.time(), problems[chat_id])
         else:
             _bad.pop(chat_id, None)
 

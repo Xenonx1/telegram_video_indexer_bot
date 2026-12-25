@@ -2,6 +2,7 @@
 The user account forwards them once to MIRROR_CHANNEL_ID, and the bot reads the copy there."""
 import asyncio
 import logging
+import random
 import time
 
 import config
@@ -14,65 +15,157 @@ _lock = asyncio.Lock()      # one forward at a time, so a video is never copied 
 _ready = False
 
 
-async def _copy_ids(chat_id, msg_ids):
-    """{original msg_id: msg_id of its copy}, forwarding the ones not copied yet."""
+_wanted = {}        # chat_id -> {msg_id: None} seen in a search and not copied yet (copied first)
+_refused = set()    # (chat_id, msg_id) that could not be copied, not retried until a restart
+PAGE = 100          # videos looked at per step while working through a chat
+RESCAN = 6 * 3600   # a finished chat is looked at again after this, to catch new videos
+
+
+async def _used():
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    used = await db.kv_get("mirror_count") or {}
+    return used if used.get("day") == day else {"day": day, "n": 0, "stopped": False}
+
+
+async def _remember_chat(chat_id):
+    chats = await db.kv_get("mirror_chats", [])
+    if chat_id not in chats:
+        await db.kv_set("mirror_chats", chats + [chat_id])
+
+
+async def _copy(chat_id, msg_ids):
+    """Forward videos one at a time, with a pause after each, and remember the copies."""
     global _ready
     user = indexer._user
     async with _lock:
         if not _ready:
             await user.get_dialogs()      # a fresh string session must learn the chats first
             _ready = True
-        have = await db.mirror_map(chat_id, msg_ids)
-        todo = [i for i in msg_ids if i not in have]
-        day = time.strftime("%Y-%m-%d", time.gmtime())
-        used = await db.kv_get("mirror_count") or {}
-        if used.get("day") != day:
-            used = {"day": day, "n": 0, "stopped": False}
-        room = 0 if used["stopped"] else max(config.MIRROR_DAILY_LIMIT - used["n"], 0)
-        todo = todo[:min(room, config.MIRROR_PER_SEARCH)]
-        if todo:
-            used["n"] += len(todo)          # counted before sending, so failures count too
+        for msg_id in msg_ids:
+            used = await _used()
+            if used["stopped"] or used["n"] >= config.MIRROR_DAILY_LIMIT:
+                return
+            used["n"] += 1                 # counted before sending, so failures count too
             await db.kv_set("mirror_count", used)
             normal = user.flood_sleep_threshold
-            user.flood_sleep_threshold = 0      # a flood warning must reach us, not be slept through
+            user.flood_sleep_threshold = 0     # a flood warning must reach us, not be slept through
             try:
-                sent = await user.forward_messages(config.MIRROR_CHANNEL_ID, todo, from_peer=chat_id,
+                sent = await user.forward_messages(config.MIRROR_CHANNEL_ID, [msg_id], from_peer=chat_id,
                                                    drop_author=True, silent=True)
             except Exception as exc:
                 if "Flood" in type(exc).__name__:
                     used["stopped"] = True
                     await db.kv_set("mirror_count", used)
                     log.warning("Flood warning: no more forwarding today")
+                else:
+                    _refused.update((chat_id, i) for i in msg_ids)
                 raise
             finally:
                 user.flood_sleep_threshold = normal
-            for msg_id, copy in zip(todo, sent):
-                if copy is not None:
-                    have[msg_id] = copy.id
-                    await db.mirror_save(chat_id, msg_id, copy.id)
-        return have
+            if sent and sent[0] is not None:
+                await db.mirror_save(chat_id, msg_id, sent[0].id)
+            else:
+                _refused.add((chat_id, msg_id))
+            await asyncio.sleep(random.uniform(2, 3))
 
 
 async def fill(bot, chat_id, msg_ids, msgs):
-    """Replace the messages the bot could not open with their copies."""
+    """Used by searches: read copies that already exist, and queue the rest. Never forwards."""
     msgs = list(msgs) or [None] * len(msg_ids)
     missing = [i for i, m in zip(msg_ids, msgs) if not media_of(m)]
     if not (missing and indexer._user and config.MIRROR_CHANNEL_ID):
         return msgs
     try:
-        # shield: a slow inline query must not cancel between forwarding and saving
-        have = await asyncio.shield(_copy_ids(chat_id, missing))
-        ids = [i for i in missing if i in have]
-        if not ids:
-            return msgs
-        copies = dict(zip(ids, await bot.get_messages(config.MIRROR_CHANNEL_ID, ids=[have[i] for i in ids])))
-        for i, m in copies.items():
-            if m is None:       # the copy was deleted: forward again on the next search
-                await db.mirror_delete(chat_id, i)
+        have = await db.mirror_map(chat_id, missing)
+        copies = {}
+        if have:
+            got = await bot.get_messages(config.MIRROR_CHANNEL_ID, ids=list(have.values()))
+            copies = dict(zip(have, got))
+            for i, m in copies.items():
+                if m is None:       # the copy was deleted: queue it again
+                    await db.mirror_delete(chat_id, i)
+        queue = [i for i in missing if not copies.get(i) and (chat_id, i) not in _refused]
+        if queue:
+            _wanted.setdefault(chat_id, {}).update(dict.fromkeys(queue))
+            await _remember_chat(chat_id)
         return [copies.get(i) or m for i, m in zip(msg_ids, msgs)]
     except Exception as exc:  # noqa: BLE001
-        log.warning("Could not mirror videos from %s: %s: %s", chat_id, type(exc).__name__, exc)
+        log.warning("Could not read copies for %s: %s: %s", chat_id, type(exc).__name__, exc)
         return msgs
+
+
+async def _missing(bot, chat_id, msg_ids):
+    """Which of these the bot cannot open and has no copy of."""
+    have = await db.mirror_map(chat_id, msg_ids)
+    ids = [i for i in msg_ids if i not in have and (chat_id, i) not in _refused]
+    if not ids:
+        return []
+    msgs = await bot.get_messages(chat_id, ids=ids)
+    return [i for i, m in zip(ids, msgs) if not media_of(m)]
+
+
+async def step(bot):
+    """Copy at most one batch. Searched videos go first, then the backlog, newest first."""
+    used = await _used()
+    left = 0 if used["stopped"] else config.MIRROR_DAILY_LIMIT - used["n"]
+    if left <= 0:
+        return
+    for chat_id in list(_wanted):
+        ids = list(_wanted[chat_id])[:min(config.MIRROR_BATCH, left)]
+        for i in ids:
+            _wanted[chat_id].pop(i)
+        if not _wanted[chat_id]:
+            del _wanted[chat_id]
+        ids = [i for i in ids if i not in await db.mirror_map(chat_id, ids)]
+        if ids:
+            await _copy(chat_id, ids)
+            return
+    # a fifth of the day's allowance is kept for videos people actually search
+    left = min(left - config.MIRROR_DAILY_LIMIT // 5, config.MIRROR_BATCH)
+    if left <= 0:
+        return
+    for chat_id in await db.kv_get("mirror_chats", []):
+        for kind in ("", "img:"):
+            key = f"mirror_pos:{chat_id}:{kind}"
+            pos = await db.kv_get(key) or {"at": 0, "done": 0}
+            if pos["done"] and time.time() - pos["done"] < RESCAN:
+                continue
+            at = 0 if pos["done"] else pos["at"]
+            rows, more = await db.search(kind, PAGE, at, {"chat_id": chat_id})
+            try:
+                missing = await _missing(bot, chat_id, [r["msg_id"] for r in rows]) if rows else []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Skipping chat %s for now: %s: %s", chat_id, type(exc).__name__, exc)
+                await db.kv_set(key, {"at": at, "done": time.time()})
+                continue
+            if len(missing) <= left:        # this page is finished
+                await db.kv_set(key, {"at": at + PAGE, "done": 0 if more else time.time()})
+            else:
+                await db.kv_set(key, {"at": at, "done": 0})
+            if missing:
+                await _copy(chat_id, missing[:left])
+            return                          # one page per step keeps the load light
+
+
+async def worker(bot):
+    """Background copying at a steady pace."""
+    if not (indexer._user and config.MIRROR_CHANNEL_ID):
+        return
+    await asyncio.sleep(60)
+    try:        # find chats the bot cannot read without waiting for someone to search them
+        for chat_id in await db.chat_ids():
+            ids = await db.sample_msg_ids(chat_id)
+            if ids and await _missing(bot, chat_id, ids):
+                await _remember_chat(chat_id)
+            await asyncio.sleep(2)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not check which chats need copies: %s", exc)
+    while True:
+        try:
+            await step(bot)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Background copy: %s: %s", type(exc).__name__, exc)
+        await asyncio.sleep(config.MIRROR_INTERVAL)
 
 
 async def really_gone(chat_id, msg_ids):

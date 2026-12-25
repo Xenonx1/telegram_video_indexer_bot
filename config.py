@@ -52,8 +52,9 @@ def _number(name, default):
     return int(value) if value.isdigit() else default
 
 
-MIRROR_DAILY_LIMIT = _number("MIRROR_DAILY_LIMIT", 100)     # videos forwarded to the mirror per day
-MIRROR_PER_SEARCH = _number("MIRROR_PER_SEARCH", 5)
+MIRROR_DAILY_LIMIT = _number("MIRROR_DAILY_LIMIT", 10000)     # videos forwarded to the mirror per day
+MIRROR_BATCH = max(1, min(_number("MIRROR_BATCH", 30), 30))     # videos per background step
+MIRROR_INTERVAL = max(3, _number("MIRROR_INTERVAL", 3))           # seconds between steps
 STORAGE_LIMIT_MB = _number("STORAGE_LIMIT_MB", 512)
 PUBLIC_INLINE = _get("PUBLIC_INLINE").lower() in ("1", "true", "yes")  # let anyone search
 PORT = int(_get("PORT", "10000") or "10000")

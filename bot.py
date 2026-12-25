@@ -13,6 +13,7 @@ import deep
 import deepcmds
 import features
 import indexer
+import mirror
 import inline
 import web
 
@@ -55,6 +56,7 @@ async def main():
         features.register(bot, state)
         await features.reapply_tags()
         state["upkeep_task"] = asyncio.create_task(features.upkeep(bot))
+        state["mirror_task"] = asyncio.create_task(mirror.worker(bot))
         state["deep_task"] = asyncio.create_task(deep.worker(bot, user))   # scene queue, runs in the background
 
         log.info("Ready as @%s, searching %s chats, old-video indexing %s",
