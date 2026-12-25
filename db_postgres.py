@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS tvs_topics (
 );
 ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS tsv tsvector
     GENERATED ALWAYS AS (to_tsvector('simple', search_text)) STORED;
+CREATE INDEX IF NOT EXISTS tvs_videos_topic_idx ON tvs_videos (chat_id, topic_id);
 CREATE INDEX IF NOT EXISTS tvs_videos_posted_idx ON tvs_videos (posted_at DESC);
 CREATE INDEX IF NOT EXISTS tvs_videos_tsv_idx    ON tvs_videos USING GIN (tsv);
 CREATE INDEX IF NOT EXISTS tvs_videos_tags_idx   ON tvs_videos USING GIN (hashtags);

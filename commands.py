@@ -75,7 +75,8 @@ DATA
 /summary - report now (also sent weekly)
 /backup - export the index
 /restore - reply to a backup file
-/migrate - copy Neon to MongoDB"""
+/migrate - copy PostgreSQL to MongoDB
+/migrate back - MongoDB to PostgreSQL"""
 
 NEEDS_SESSION = "This needs SESSION_STRING (a user account that is a member of the chat). Add it in Render > Environment."
 
@@ -207,7 +208,7 @@ def register(bot, user, state, username):
             "New videos are indexed automatically. (Old videos need SESSION_STRING and /index.)"
         await event.respond(f"Added: {title} ({chat_id})\n{extra}")
 
-    @bot.on(events.NewMessage(pattern=r"^/migrate(@\w+)?$", func=lambda e: e.is_private))
+    @bot.on(events.NewMessage(pattern=r"^/migrate(@\w+)?(\s+back)?$", func=lambda e: e.is_private))
     async def migrate_cmd(event):
         if not is_admin(event):
             return
@@ -221,7 +222,11 @@ def register(bot, user, state, username):
         await event.respond("Migration started...")
         try:
             import migrate
-            result = await migrate.run(event.respond)
+            back = bool(event.pattern_match.group(2))
+            if back and state["jobs"]:
+                await event.respond("Send /stop first, so nothing is added while copying.")
+                return
+            result = await (migrate.to_postgres if back else migrate.run)(event.respond)
             state["chat_ids"].update(await db.chat_ids())
             await indexer.load_state()
             await event.respond(result)
