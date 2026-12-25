@@ -136,6 +136,8 @@ async def step(bot):
             try:
                 missing = await _missing(bot, chat_id, [r["msg_id"] for r in rows]) if rows else []
             except Exception as exc:  # noqa: BLE001
+                global _last_error
+                _last_error = f"chat {chat_id} skipped: {type(exc).__name__}: {str(exc)[:150]}"
                 log.warning("Skipping chat %s for now: %s: %s", chat_id, type(exc).__name__, exc)
                 await db.kv_set(key, {"at": at, "done": time.time()})
                 continue
@@ -195,6 +197,21 @@ async def status(bot):
     except Exception as exc:  # noqa: BLE001
         lines.append(f"Bot admin check failed: {type(exc).__name__}")
     lines.append(f"Last error: {_last_error or 'none since restart'}")
+    lines.append(f"Refused by Telegram since restart: {len(_refused)}")
+    known = {c["chat_id"]: c for c in await db.list_chats()}
+    wanted = await db.kv_get("mirror_chats", [])
+    if any(c not in known for c in wanted):          # forget removed chats
+        wanted = [c for c in wanted if c in known]
+        await db.kv_set("mirror_chats", wanted)
+    for chat_id in wanted:
+        seen, finished = 0, True
+        for kind in ("", "img:"):
+            pos = await db.kv_get(f"mirror_pos:{chat_id}:{kind}") or {"at": 0, "done": 0}
+            seen += pos["at"]
+            finished = finished and bool(pos["done"])
+        total = known[chat_id]["videos"]
+        state = "finished" if finished else f"checked about {min(seen, total)} of {total}"
+        lines.append(f"- {known[chat_id]['title']}: {state}")
     return "\n".join(lines)
 
 
