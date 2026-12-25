@@ -72,6 +72,7 @@ SCENES
 
 DATA
 /stats - totals, storage, forwards today
+/mirror - why copying is or isn't running
 /summary - report now (also sent weekly)
 /backup - export the index
 /restore - reply to a backup file

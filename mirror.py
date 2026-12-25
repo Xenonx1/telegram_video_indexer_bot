@@ -18,6 +18,7 @@ _ready = False
 _wanted = {}        # chat_id -> {msg_id: None} seen in a search and not copied yet (copied first)
 _refused = set()    # (chat_id, msg_id) that could not be copied, not retried until a restart
 PAGE = 100          # videos looked at per step while working through a chat
+_last_error = ""     # shown by /mirror
 RESCAN = 6 * 3600   # a finished chat is looked at again after this, to catch new videos
 
 
@@ -164,8 +165,37 @@ async def worker(bot):
         try:
             await step(bot)
         except Exception as exc:  # noqa: BLE001
+            global _last_error
+            _last_error = f"{time.strftime('%H:%M UTC', time.gmtime())} {type(exc).__name__}: {str(exc)[:200]}"
             log.warning("Background copy: %s: %s", type(exc).__name__, exc)
         await asyncio.sleep(config.MIRROR_INTERVAL)
+
+
+async def status(bot):
+    """Why copying is or is not happening, in a few lines."""
+    if not config.MIRROR_CHANNEL_ID:
+        return "MIRROR_CHANNEL_ID is not set (or is not a number)."
+    if not indexer._user:
+        return "SESSION_STRING is missing, so nothing can be forwarded."
+    used = await _used()
+    lines = [f"Today: {used['n']}/{config.MIRROR_DAILY_LIMIT}",
+             f"Stopped by a flood warning: {'YES, until 00:00 UTC' if used['stopped'] else 'no'}",
+             f"Batch {config.MIRROR_BATCH}, interval {config.MIRROR_INTERVAL}s",
+             f"Chats needing copies: {len(await db.kv_get('mirror_chats', []))}",
+             f"Searched videos waiting: {sum(map(len, _wanted.values()))}"]
+    for name, client in (("Bot", bot), ("Your account", indexer._user)):
+        try:
+            await client.get_messages(config.MIRROR_CHANNEL_ID, ids=[1])
+            lines.append(f"{name} can open the mirror channel: yes")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"{name} can open the mirror channel: NO ({type(exc).__name__})")
+    try:
+        rights = await bot.get_permissions(config.MIRROR_CHANNEL_ID, "me")
+        lines.append(f"Bot is admin there: {'yes' if rights.is_admin else 'NO'}")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"Bot admin check failed: {type(exc).__name__}")
+    lines.append(f"Last error: {_last_error or 'none since restart'}")
+    return "\n".join(lines)
 
 
 async def really_gone(chat_id, msg_ids):

@@ -307,6 +307,11 @@ def register(bot, state):
         await db.add_tags(row["id"], tags)
         await event.respond("Tagged: " + " ".join("#" + t for t in tags))
 
+    @command(r"^/mirror(@\w+)?$", admin_only=True)
+    async def mirror_status(event):
+        import mirror       # imported here because mirror is loaded after this module
+        await event.respond(await mirror.status(bot))
+
     @command(r"^/failed(@\w+)?$", admin_only=True)
     async def failed(event):
         jobs = await db.failed_jobs(10)
