@@ -16,6 +16,7 @@ from telethon.tl.types import (
     MessageActionTopicEdit,
 )
 
+import config
 import db
 from utils import make_fp, make_meta, make_search_text, slug
 
@@ -231,6 +232,8 @@ def _has_image_or_file(msg):
 
 def image_info(msg, chat_id, chat_title="", topic_id=None, topic_title=""):
     """Same kind of dict as video_info, for a photo or an image sent as a file."""
+    if not config.INDEX_IMAGES:
+        return None
     file_name = None
     if isinstance(getattr(msg, "media", None), MessageMediaPhoto) and msg.photo:
         media, mime = msg.photo, "image/jpeg"
@@ -314,6 +317,8 @@ async def backfill(user, chat_id, progress=None, update=False):
     total_scanned = total_added = 0
     for column, flt in (("cp_video", InputMessagesFilterVideo), ("cp_doc", InputMessagesFilterDocument),
                         ("cp_photo", InputMessagesFilterPhotos)):
+        if column == "cp_photo" and not config.INDEX_IMAGES:
+            continue
         base_s, base_a = total_scanned, total_added
 
         async def on_flush(scanned, added, base_s=base_s, base_a=base_a):

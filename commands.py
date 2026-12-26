@@ -59,6 +59,7 @@ INDEXING
 /reindex [id] - rescan from the start
 /stop - stop indexing
 /dedupe - delete duplicates
+/delimages - remove stored images
 /tag words - reply to add your own tags
 
 SCENES

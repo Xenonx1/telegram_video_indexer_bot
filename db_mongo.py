@@ -444,3 +444,23 @@ async def export_videos(after, limit=1000):
 async def export_segments(video_ids):
     cur = d.tvs_segments.find({"video_id": {"$in": list(video_ids)}}, {"_id": 0, "words": 0})
     return await cur.sort([("video_id", 1), ("seg_no", 1)]).to_list()
+
+
+# ---------------- removing images ----------------
+async def count_images():
+    return await d.tvs_videos.count_documents({"mime": {"$regex": "^image/"}})
+
+
+async def delete_images():
+    total = 0
+    while True:
+        rows = await d.tvs_videos.find({"mime": {"$regex": "^image/"}}, {"_id": 1}).limit(5000).to_list()
+        if not rows:
+            break
+        total += await _delete_videos({"_id": {"$in": [r["_id"] for r in rows]}})
+    await d.tvs_chats.update_many({}, {"$set": {"cp_photo": 0}})
+    return total
+
+
+async def compact():
+    pass

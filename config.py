@@ -56,6 +56,7 @@ MIRROR_DAILY_LIMIT = _number("MIRROR_DAILY_LIMIT", 10000)     # videos forwarded
 MIRROR_BATCH = max(1, min(_number("MIRROR_BATCH", 30), 30))     # videos per background step
 MIRROR_INTERVAL = max(3, _number("MIRROR_INTERVAL", 3))           # seconds between steps
 STORAGE_LIMIT_MB = _number("STORAGE_LIMIT_MB", 512)
+INDEX_IMAGES = _get("INDEX_IMAGES").lower() in ("1", "true", "yes", "on")    # off: videos only
 PUBLIC_INLINE = _get("PUBLIC_INLINE").lower() in ("1", "true", "yes")  # let anyone search
 PORT = int(_get("PORT", "10000") or "10000")
 

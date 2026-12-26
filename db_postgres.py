@@ -660,3 +660,27 @@ async def export_segments(video_ids):
                                "source FROM tvs_video_segments WHERE video_id = ANY($1::bigint[]) "
                                "ORDER BY video_id, seg_no", list(video_ids))
     return [dict(r) for r in rows]
+
+
+# ---------------- removing images ----------------
+async def count_images():
+    return await _run("fetchval", "SELECT count(*) FROM tvs_videos WHERE mime LIKE 'image/%'")
+
+
+async def delete_images():
+    total = 0
+    while True:      # small batches: a free plan has little disk for the change log
+        n = await _run("fetchval", "WITH d AS (DELETE FROM tvs_videos WHERE id IN "
+                       "(SELECT id FROM tvs_videos WHERE mime LIKE 'image/%' LIMIT 5000) RETURNING 1) "
+                       "SELECT count(*) FROM d")
+        total += n
+        if not n:
+            break
+    await _run("execute", "UPDATE tvs_chats SET cp_photo=0")
+    return total
+
+
+async def compact():
+    """Give the freed space back to the disk. Searches wait while this runs."""
+    async with pool.acquire() as con:
+        await con.execute("VACUUM FULL ANALYZE tvs_videos", timeout=1800)

@@ -312,6 +312,34 @@ def register(bot, state):
         import mirror       # imported here because mirror is loaded after this module
         await event.respond(await mirror.status(bot))
 
+    @command(r"^/delimages(@\w+)?(\s+yes)?$", admin_only=True)
+    async def delimages(event):
+        if config.INDEX_IMAGES:
+            await event.respond("INDEX_IMAGES is on, so they would come back. Turn it off first.")
+            return
+        if not event.pattern_match.group(2):
+            await event.respond(f"{await db.count_images()} images are in the index. "
+                                "Send /delimages yes to remove them (files in your chats stay).")
+            return
+        if state["jobs"]:
+            await event.respond("Send /stop first.")
+            return
+        await event.respond("Removing images, this can take a while...")
+        try:
+            total = await db.delete_images()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Removing images failed")
+            await event.respond(f"Stopped: {type(exc).__name__}: {str(exc)[:200]}. It is safe to send again.")
+            return
+        try:
+            await db.compact()
+            note = ""
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Compacting failed: %s", exc)
+            note = " The space will be reused, but the size shown may not drop."
+        line, _ = await storage_line()
+        await event.respond(f"Removed {total} images.{note}\n{line}")
+
     @command(r"^/failed(@\w+)?$", admin_only=True)
     async def failed(event):
         jobs = await db.failed_jobs(10)
