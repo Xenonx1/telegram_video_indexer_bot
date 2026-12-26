@@ -58,9 +58,11 @@ async def _copy(chat_id, msg_ids):
                     used["stopped"] = True
                     await db.kv_set("mirror_count", used)
                     log.warning("Flood warning: no more forwarding today")
-                else:
-                    _refused.update((chat_id, i) for i in msg_ids)
-                raise
+                    raise
+                if "MessageId" not in type(exc).__name__:
+                    raise                      # not about this one video: stop the batch
+                _refused.add((chat_id, msg_id))    # only this video, carry on with the rest
+                sent = None
             finally:
                 user.flood_sleep_threshold = normal
             if sent and sent[0] is not None:
